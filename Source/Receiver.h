@@ -11,6 +11,7 @@
 #include <mutex>
 #include <vector>
 #include <memory>
+#include <map>
 
 namespace bridge
 {
@@ -39,6 +40,35 @@ inline float sampleAt (const uint8_t* d, int type, int i)
     if (type == 1) { const int16_t v = (int16_t) (d[i * 2] | d[i * 2 + 1] << 8); return (float) v / 32768.0f; }
     if (type == 2) { int32_t v = d[i * 3] | d[i * 3 + 1] << 8 | d[i * 3 + 2] << 16; if (v & 0x800000) v -= 0x1000000; return (float) v / 8388608.0f; }
     float f; std::memcpy (&f, d + i * 4, 4); return f;
+}
+
+// [aes67] what a SAP announcement's SDP says about a stream (EMBER16: s=SP16-..., L24, one group per stream)
+struct SdpInfo { juce::String name, group; int port = 0, channels = 0, rate = 0; uint32_t ssrc = 0; };
+inline bool parseSap (const uint8_t* p, int n, SdpInfo& out)
+{
+    if (n < 8 || (p[0] >> 5) != 1 || (p[0] & 0x04) != 0) return false;          // SAP v1, an announcement (not a deletion)
+    int off = 8 + p[1] * 4;                                                       // + authentication
+    if (off >= n) return false;
+    const juce::String rest (juce::CharPointer_UTF8 ((const char*) p + off), (size_t) (n - off));
+    juce::String sdpText = rest;
+    if (rest.startsWith ("application/sdp")) sdpText = juce::String (juce::CharPointer_UTF8 ((const char*) p + off + 16), (size_t) juce::jmax (0, n - off - 16));
+    if (! sdpText.startsWith ("v=0")) return false;
+    for (auto line : juce::StringArray::fromLines (sdpText))
+    {
+        line = line.trim();
+        if (line.startsWith ("s=")) out.name = line.substring (2);
+        else if (line.startsWith ("o=")) out.ssrc = (uint32_t) juce::StringArray::fromTokens (line.substring (2), " ", "")[1].getLargeIntValue();
+        else if (line.startsWith ("c=IN IP4 ")) out.group = line.substring (9).upToFirstOccurrenceOf ("/", false, false);
+        else if (line.startsWith ("m=audio ")) out.port = line.substring (8).getIntValue();
+        else if (line.startsWith ("a=rtpmap:"))
+        {
+            const auto f = line.fromFirstOccurrenceOf (" ", false, false);         // L24/44100/8
+            if (! f.startsWithIgnoreCase ("L24/")) return false;
+            const auto parts = juce::StringArray::fromTokens (f, "/", "");
+            out.rate = parts[1].getIntValue(); out.channels = parts.size() > 2 ? parts[2].getIntValue() : 1;
+        }
+    }
+    return out.name.isNotEmpty() && out.channels > 0 && out.rate > 0 && out.port > 0 && out.group.isNotEmpty();
 }
 
 // one incoming stream: network thread push(), audio thread pull()
@@ -95,6 +125,42 @@ public:
         }
         fifo->finishedWrite (p.samples);
         writePos.store ((juce::int64) (p.frame + 1) * p.samples);           // after the samples are in
+        packets.fetch_add (1);
+        lastPacketMs.store (juce::Time::getMillisecondCounter());
+    }
+
+    // [aes67] network thread: an RTP L24 packet (big endian), positioned by its 32-bit timestamp (= sample count)
+    void pushRtp (uint32_t ts, const uint8_t* payload, int samples)
+    {
+        if (samples <= 0) return;
+        if (haveTs)
+        {
+            const int32_t d = (int32_t) (ts - nextTs);                      // wraps cleanly
+            if (d > 0 && d < 1 << 16) { lost.fetch_add (1); writeSilence (d); rtpPos += d; }   // a missing packet = its silence
+            else if (d < 0) return;                                          // late / duplicate
+            else if (d != 0) { rtpPos = 0; }                                 // a jump: start the count again
+        }
+        haveTs = true; nextTs = ts + (uint32_t) samples;
+        int a, as, b, bs;
+        fifo->prepareToWrite (samples, a, as, b, bs);
+        if (as + bs < samples) { overruns.fetch_add (1); return; }
+        int k = 0;
+        for (int part = 0; part < 2; ++part)
+        {
+            const int at = part ? b : a, len = part ? bs : as;
+            for (int j = 0; j < len; ++j, ++k)
+                for (int c = 0; c < channels; ++c)
+                {
+                    const uint8_t* q = payload + (k * channels + c) * 3;
+                    int32_t v = q[0] << 16 | q[1] << 8 | q[2]; if (v & 0x800000) v -= 0x1000000;
+                    const float f = (float) v / 8388608.0f;
+                    ring[(size_t) (at + j) * (size_t) channels + (size_t) c] = f;
+                    if (std::abs (f) > peak[c & 15].load (std::memory_order_relaxed)) peak[c & 15].store (std::abs (f), std::memory_order_relaxed);
+                }
+        }
+        fifo->finishedWrite (samples);
+        rtpPos += samples;
+        writePos.store (rtpPos);
         packets.fetch_add (1);
         lastPacketMs.store (juce::Time::getMillisecondCounter());
     }
@@ -188,6 +254,7 @@ private:
     bool havePrev = false; uint32_t prevFrame = 0;
     bool running = false;
     juce::int64 rpos = 0;
+    bool haveTs = false; uint32_t nextTs = 0; juce::int64 rtpPos = 0;   // [aes67]
     std::atomic<juce::int64> writePos { 0 };
     double ratio = 1.0, integ = 0.0, smooth = -1.0;
     void skip (int frames)
@@ -215,13 +282,16 @@ private:
 class Receiver final : private juce::Thread
 {
 public:
-    explicit Receiver (int port = kVbanPort) : juce::Thread ("vban rx"), udpPort (port)
+    explicit Receiver (int port = kVbanPort, int rtpPort = 5004, int sapPort = 9875)
+        : juce::Thread ("vban rx"), udpPort (port), rtp (*this, rtpPort, false), sap (*this, sapPort, true)
     {
         socket.setEnablePortReuse (true);
         bound = socket.bindToPort (udpPort);
         if (bound) startThread (juce::Thread::Priority::high);
+        rtp.start(); sap.start();
     }
-    ~Receiver() override { signalThreadShouldExit(); socket.shutdown(); stopThread (2000); }
+    ~Receiver() override { rtp.stop(); sap.stop(); signalThreadShouldExit(); socket.shutdown(); stopThread (2000); }
+    bool rtpListening() const { return rtp.bound; }
     bool listening() const { return bound; }
     int port() const { return udpPort; }
 
@@ -241,6 +311,78 @@ public:
     }
 
 private:
+    // [aes67] SAP listener (239.255.255.255:9875): announcements become known streams (by SSRC); RTP listener (5004):
+    // joins each announced group and feeds the packets in. Unicast RTP to this computer works without joining.
+    std::map<uint32_t, SdpInfo> known;                                            // under `lock`
+    struct Listener final : juce::Thread
+    {
+        Listener (Receiver& r, int p, bool isSap) : juce::Thread (isSap ? "sap rx" : "rtp rx"), owner (r), port (p), sapMode (isSap) {}
+        Receiver& owner; const int port; const bool sapMode; bool bound = false;
+        juce::DatagramSocket sock { false };
+        void start()
+        {
+            sock.setEnablePortReuse (true);
+            bound = sock.bindToPort (port);
+            if (bound && sapMode) sock.joinMulticast ("239.255.255.255");
+            if (bound) startThread (juce::Thread::Priority::high);
+        }
+        void stop() { signalThreadShouldExit(); sock.shutdown(); stopThread (2000); }
+        void run() override
+        {
+            uint8_t buf[2048];
+            while (! threadShouldExit())
+            {
+                if (sock.waitUntilReady (true, 100) != 1) continue;
+                juce::String ip; int from = 0;
+                const int n = sock.read (buf, (int) sizeof buf, false, ip, from);
+                if (n <= 0) continue;
+                if (sapMode) owner.onSap (buf, n);
+                else owner.onRtp (buf, n, ip);
+            }
+        }
+    };
+    void onSap (const uint8_t* p, int n)
+    {
+        SdpInfo info;
+        if (! parseSap (p, n, info)) return;
+        const std::lock_guard<std::mutex> g (lock);
+        if (filter.isNotEmpty() && ! info.name.startsWith (filter)) return;
+        const bool isNew = known.find (info.ssrc) == known.end();
+        known[info.ssrc] = info;
+        if (isNew && info.group.startsWith ("2")) rtp.sock.joinMulticast (info.group);   // 224-239: multicast
+    }
+    void onRtp (const uint8_t* p, int n, const juce::String& ip)
+    {
+        if (n < 12 || (p[0] >> 6) != 2 || (p[1] & 0x7f) != 96) return;
+        const int cc = p[0] & 0x0f, ext = (p[0] >> 4) & 1;
+        int off = 12 + cc * 4;
+        if (ext && off + 4 <= n) off += 4 + 4 * (p[off + 2] << 8 | p[off + 3]);
+        const uint32_t ts = (uint32_t) p[4] << 24 | (uint32_t) p[5] << 16 | (uint32_t) p[6] << 8 | p[7];
+        const uint32_t ssrc = (uint32_t) p[8] << 24 | (uint32_t) p[9] << 16 | (uint32_t) p[10] << 8 | p[11];
+        std::shared_ptr<Stream> s;
+        {
+            const std::lock_guard<std::mutex> g (lock);
+            const auto it = known.find (ssrc);
+            if (it == known.end()) return;                                   // not announced (yet)
+            const auto& info = it->second;
+            if ((n - off) % (3 * info.channels) != 0) return;
+            const juce::String key = "RTP " + info.name;
+            for (auto& x : list) if (x->name == info.name && x->from == ip) s = x;
+            if (s == nullptr || s->channels != info.channels || s->inRate != info.rate)
+            {
+                int first = 0;
+                for (auto& x : list) if (x != s) first = juce::jmax (first, x->outFirst.load() + x->channels);
+                auto ns = std::make_shared<Stream> (info.name, ip, info.channels, info.rate);
+                for (auto& x : list) if (x != s && x->from == ip && x->leader == nullptr) { ns->leader = x.get(); ns->leaderHold = x; break; }
+                ns->outFirst.store (s != nullptr ? s->outFirst.load() : first);
+                if (s != nullptr) std::replace (list.begin(), list.end(), s, ns); else list.push_back (ns);
+                ++version;
+                s = ns;
+            }
+        }
+        s->pushRtp (ts, p + off, (n - off) / (3 * s->channels));
+    }
+    Listener rtp, sap;
     int udpPort;
     bool bound = false;
     juce::DatagramSocket socket { false };

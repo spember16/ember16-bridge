@@ -16,6 +16,8 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include <string>
+#include <cstdio>
 static inline void thread_role (const char*) {}
 static inline void logLine (const juce::String& s) { std::fprintf (stderr, "%s\n", s.toRawUTF8()); }
 #include <ifaddrs.h>
@@ -47,6 +49,49 @@ inline void put24 (uint8_t* p, float v)              // -1 .. 1 -> 24-bit little
 // samples per packet for a channel count: as many as fit (<= 256), a multiple of 16
 inline int samplesPerPacket (int channels) { int n = kMaxData / (3 * channels); n = n > 256 ? 256 : n; return n - n % 16; }
 
+// [aes67] the RTP side (AES67 style; the PTP clock comes later): RTP v2, payload type 96 = L24 (24-bit big endian),
+// 48 samples a packet (1.09 ms at 44.1 kHz), the RTP timestamp = the stream's sample count, one multicast group per
+// stream (239.69.<this unit's last address byte>.<stream 1..5>, port 5004) or unicast to the target; each stream is
+// announced by SAP (RFC 2974: 239.255.255.255:9875, every 30 s) with an SDP naming it (s=SP16-OUTS ...) and its
+// format, so receivers find it by name. SSRC = the SDP session id, so a receiver maps packets to announcements.
+namespace aes67
+{
+constexpr int kRtpPort = 5004, kSapPort = 9875, kRtpHeader = 12, kSamples = 48, kPayloadType = 96;
+inline void rtpHeader (uint8_t* p, uint16_t seq, uint32_t ts, uint32_t ssrc)
+{
+    p[0] = 0x80; p[1] = (uint8_t) kPayloadType;
+    p[2] = (uint8_t) (seq >> 8); p[3] = (uint8_t) seq;
+    p[4] = (uint8_t) (ts >> 24); p[5] = (uint8_t) (ts >> 16); p[6] = (uint8_t) (ts >> 8); p[7] = (uint8_t) ts;
+    p[8] = (uint8_t) (ssrc >> 24); p[9] = (uint8_t) (ssrc >> 16); p[10] = (uint8_t) (ssrc >> 8); p[11] = (uint8_t) ssrc;
+}
+inline void putL24 (uint8_t* p, float v)              // -1 .. 1 -> 24-bit BIG endian (network order), clipped
+{
+    v = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+    const int32_t s = (int32_t) std::lrint (v * 8388607.0f);
+    p[0] = (uint8_t) (s >> 16); p[1] = (uint8_t) (s >> 8); p[2] = (uint8_t) s;
+}
+inline std::string sdp (const std::string& name, uint32_t ssrc, const std::string& from, const std::string& group, int port, int channels, int rate)
+{
+    std::string g = group.rfind ("239.", 0) == 0 ? group + "/16" : group;           // multicast: TTL
+    return "v=0\r\no=- " + std::to_string (ssrc) + " 0 IN IP4 " + from + "\r\ns=" + name + "\r\nc=IN IP4 " + g
+           + "\r\nt=0 0\r\nm=audio " + std::to_string (port) + " RTP/AVP " + std::to_string (kPayloadType)
+           + "\r\na=rtpmap:" + std::to_string (kPayloadType) + " L24/" + std::to_string (rate) + "/" + std::to_string (channels)
+           + "\r\na=framecount:" + std::to_string (kSamples) + "\r\na=recvonly\r\na=mediaclk:direct=0\r\n";
+}
+// a SAP announcement (v1, IPv4 source, no auth) carrying the SDP
+inline std::vector<uint8_t> sap (uint16_t msgId, const std::string& fromIp, const std::string& sdpText)
+{
+    std::vector<uint8_t> p { 0x20, 0x00, (uint8_t) (msgId >> 8), (uint8_t) msgId };
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    std::sscanf (fromIp.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d);
+    p.insert (p.end(), { (uint8_t) a, (uint8_t) b, (uint8_t) c, (uint8_t) d });
+    const char type[] = "application/sdp";
+    p.insert (p.end(), type, type + sizeof type);                                   // with its 0
+    p.insert (p.end(), sdpText.begin(), sdpText.end());
+    return p;
+}
+}
+
 enum Mode { Off = 0, Outputs = 1, Tracks = 2 };
 inline const char* modeName (int m) { static const char* n[3] = { "OFF", "OUTPUTS 8CH", "TRACKS 16X2" }; return n[m < 0 || m > 2 ? 0 : m]; }
 // this machine's IPv4 address on the wired port (eth0 on the unit, else the first non-loopback one), "" = none
@@ -70,7 +115,9 @@ inline juce::String localAddress()
 class Tap final : private juce::Thread
 {
 public:
-    Tap (int mode, const juce::String& target, int port = kPort) : juce::Thread ("sp16 vban"), host (target), udpPort (port)
+    enum Protocol { Vban = 0, Rtp = 1 };
+    Tap (int mode, const juce::String& target, int port = kPort, int protocol = Vban)
+        : juce::Thread ("sp16 vban"), host (target), udpPort (protocol == Rtp && port == kPort ? aes67::kRtpPort : port), rtp (protocol == Rtp)
     {
         if (mode == Outputs) add ("SP16-OUTS", 8);
         else
@@ -80,9 +127,22 @@ public:
         }
         tracksMode = mode == Tracks;
         socket = std::make_unique<juce::DatagramSocket> (true);           // broadcast allowed
+        if (rtp)
+        {   // [aes67] multicast groups by this unit's address (two SP-16s do not collide), or unicast to a target
+            local = localAddress();
+            const int last = local.fromLastOccurrenceOf (".", false, false).getIntValue() & 255;
+            const bool unicast = host != "255.255.255.255";
+            auto r = juce::Random::getSystemRandom();
+            for (int i = 0; i < nst; ++i)
+            {
+                st[i].nbs = aes67::kSamples;
+                st[i].ssrc = (uint32_t) r.nextInt() | 1u;
+                st[i].group = unicast ? host : "239.69." + juce::String (last) + "." + juce::String (i + 1);
+            }
+        }
         startThread();
-        logLine ("vban: sending " + juce::String (mode == Outputs ? "OUTPUTS (SP16-OUTS, 8 ch)" : "TRACKS (SP16-MASTER + 4 x 8 ch)")
-                 + " to " + host + ":" + juce::String (udpPort) + ", 44.1 kHz 24-bit");
+        logLine (juce::String (rtp ? "aes67: RTP " : "vban: sending ") + (mode == Outputs ? "OUTPUTS (SP16-OUTS, 8 ch)" : "TRACKS (SP16-MASTER + 4 x 8 ch)")
+                 + " to " + (rtp ? st[0].group + (nst > 1 ? " .." : "") : host) + ":" + juce::String (udpPort) + ", 44.1 kHz 24-bit");
     }
     ~Tap() override { open.store (false); stopThread (2000); }
 
@@ -124,6 +184,9 @@ private:
         char name[17] {};
         int ch = 0, nbs = 0;
         uint32_t frame = 0;
+        uint32_t ssrc = 0, ts = 0;                    // [aes67]
+        uint16_t seq = 0;
+        juce::String group;
         std::vector<float> buf;                       // interleaved
         std::unique_ptr<juce::AbstractFifo> fifo;
     };
@@ -136,6 +199,9 @@ private:
     std::unique_ptr<juce::DatagramSocket> socket;
     std::atomic<bool> open { true };
     std::atomic<juce::int64> sent { 0 };
+    const bool rtp = false;
+    juce::String local;
+    double lastSap = -1e9;
     float tb[16][2][kBlock] {};
     float zeros[kBlock] {};
 
@@ -175,20 +241,42 @@ private:
                 {
                     int a, as, b, bs;
                     s.fifo->prepareToRead (s.nbs, a, as, b, bs);
-                    header (pkt, s.nbs, s.ch, s.name, s.frame++);
-                    uint8_t* p = pkt + kHeader;
+                    const int hdr = rtp ? aes67::kRtpHeader : kHeader;
+                    if (rtp) { aes67::rtpHeader (pkt, s.seq++, s.ts, s.ssrc); s.ts += (uint32_t) s.nbs; }
+                    else header (pkt, s.nbs, s.ch, s.name, s.frame++);
+                    uint8_t* p = pkt + hdr;
                     for (int part = 0; part < 2; ++part)
                     {
                         const int at = part ? b : a, len = part ? bs : as;
                         for (int j = 0; j < len; ++j)
-                            for (int c = 0; c < s.ch; ++c, p += 3) put24 (p, s.buf[(size_t) (at + j) * (size_t) s.ch + (size_t) c]);
+                            for (int c = 0; c < s.ch; ++c, p += 3)
+                            {
+                                const float v = s.buf[(size_t) (at + j) * (size_t) s.ch + (size_t) c];
+                                if (rtp) aes67::putL24 (p, v); else put24 (p, v);
+                            }
                     }
                     s.fifo->finishedRead (as + bs);
-                    socket->write (host, udpPort, pkt, kHeader + s.nbs * s.ch * 3);
+                    socket->write (rtp ? s.group : host, udpPort, pkt, hdr + s.nbs * s.ch * 3);
                     sent.fetch_add (1, std::memory_order_relaxed);
                 }
             }
+            if (rtp) announce();
             wait (1);
+        }
+    }
+    // [aes67] SAP: every stream's SDP every 30 s (and at once)
+    void announce()
+    {
+        const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        if (now - lastSap < 30.0) return;
+        lastSap = now;
+        const auto from = (local.isEmpty() ? juce::String ("0.0.0.0") : local).toStdString();
+        for (int i = 0; i < nst; ++i)
+        {
+            const auto& s = st[i];
+            const auto text = aes67::sdp (s.name, s.ssrc, from, s.group.toStdString(), udpPort, s.ch, 44100);
+            const auto pk = aes67::sap ((uint16_t) (s.ssrc & 0xffff), from, text);
+            socket->write ("239.255.255.255", aes67::kSapPort, pk.data(), (int) pk.size());
         }
     }
 };

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cmath>
 #include "../Source/Receiver.h"
+#include "vban_send.h"
 
 static int fails = 0;
 static void check (bool ok, const char* what) { std::printf ("%s %s\n", ok ? "ok  " : "FAIL", what); if (! ok) ++fails; }
@@ -113,6 +114,31 @@ int main()
         s.pull (out, 8, 256, 48000.0, 10.0);
         char b[120]; std::snprintf (b, sizeof b, "a backlog (218 ms queued) is skipped: plays at %.1f ms", (double) s.fillMs.load());
         check (s.fillMs.load() < 12.0, b);
+    }
+    {   // [aes67] end to end on this machine: EMBER16's sender in RTP mode (unicast to 127.0.0.1:5004, SAP on 9875) ->
+        // the Bridge finds the stream by its announcement, joins it and plays it
+        bridge::Receiver rx;
+        check (rx.rtpListening(), "RTP / SAP listeners bound (5004, 9875)");
+        {
+            vban::Tap tap (vban::Outputs, "127.0.0.1", vban::kPort, vban::Tap::Rtp);
+            float L[64], R[64], o[6][64];
+            const float* outs[6] = { o[0], o[1], o[2], o[3], o[4], o[5] };
+            std::vector<float> out (256); float* outp[8] {}; outp[0] = out.data();
+            double ph = 0; float peakOut = 0;
+            for (int b = 0; b < 1400; ++b)                                    // ~2 s
+            {
+                for (int i = 0; i < 64; ++i, ph += 0.03) { L[i] = R[i] = 0.3f * (float) std::sin (ph); for (int c = 0; c < 6; ++c) o[c][i] = 0.0f; }
+                tap.pushBlock (L, R, outs, 6, 64);
+                if (b % 4 == 3) { std::fill (out.begin(), out.end(), 0.0f); rx.render (outp, 8, 256, 44100.0, 10.0); for (float v : out) peakOut = std::max (peakOut, std::abs (v)); }
+                juce::Thread::sleep (1);
+            }
+            const auto v = rx.streams();
+            bool found = false;
+            for (auto& s : v) if (s->name == "SP16-OUTS" && s->channels == 8 && s->inRate == 44100 && s->packets.load() > 100) found = true;
+            check (found, "the Bridge found SP16-OUTS (8 ch, 44.1 kHz) from its SAP announcement and receives its RTP");
+            char b[100]; std::snprintf (b, sizeof b, "and plays it (peak %.2f of 0.30)", peakOut);
+            check (peakOut > 0.25f && peakOut < 0.35f, b);
+        }
     }
     std::printf ("bridge_test: %s\n", fails ? (juce::String (fails) + " failed").toRawUTF8() : "all passed");
     return fails ? 1 : 0;

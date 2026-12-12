@@ -92,7 +92,7 @@ public:
         g.setColour (ui::ember); g.fillRect (24, 22, 6, 28);
         g.setColour (ui::text); g.setFont (juce::FontOptions (26.0f, juce::Font::bold)); g.drawText ("EMBER16 Bridge", 40, 18, 400, 34, juce::Justification::left);
         g.setColour (ui::dim); g.setFont (juce::FontOptions (13.0f));
-        g.drawText (rx.listening() ? "Listening for the SP-16 on UDP port " + juce::String (rx.port()) + " (VBAN)"
+        g.drawText (rx.listening() ? "Listening for the SP-16: VBAN on port " + juce::String (rx.port()) + (rx.rtpListening() ? ", AES67 (RTP 5004, SAP announcements)" : ", AES67 port 5004 busy")
                                    : "Port " + juce::String (rx.port()) + " is in use: close Voicemeeter's VBAN input or other VBAN apps",
                     40, 52, 700, 18, juce::Justification::left);
         g.setColour (ui::text); g.setFont (juce::FontOptions (14.0f, juce::Font::bold));
