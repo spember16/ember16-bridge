@@ -18,6 +18,7 @@
 #include <vector>
 #include <string>
 #include <cstdio>
+#include <cerrno>
 static inline void thread_role (const char*) {}
 static inline void logLine (const juce::String& s) { std::fprintf (stderr, "%s\n", s.toRawUTF8()); }
 #include <ifaddrs.h>
@@ -112,6 +113,27 @@ inline juce::String localAddress()
     return any;
 }
 
+// the wired port's subnet broadcast (192.168.0.255 for 192.168.0.30/24), "" = none. The unit has no default route,
+// so 255.255.255.255 (and multicast without IP_MULTICAST_IF) cannot be sent there: the subnet's own broadcast can.
+inline juce::String subnetBroadcast()
+{
+    juce::String any;
+    ifaddrs* list = nullptr;
+    if (getifaddrs (&list) != 0) return {};
+    for (auto* a = list; a != nullptr; a = a->ifa_next)
+    {
+        if (a->ifa_addr == nullptr || a->ifa_netmask == nullptr || a->ifa_addr->sa_family != AF_INET || (a->ifa_flags & IFF_LOOPBACK)) continue;
+        in_addr b;
+        b.s_addr = reinterpret_cast<sockaddr_in*> (a->ifa_addr)->sin_addr.s_addr | ~reinterpret_cast<sockaddr_in*> (a->ifa_netmask)->sin_addr.s_addr;
+        char t[INET_ADDRSTRLEN] {};
+        inet_ntop (AF_INET, &b, t, sizeof t);
+        if (juce::String (a->ifa_name) == "eth0") { freeifaddrs (list); return t; }
+        if (any.isEmpty()) any = t;
+    }
+    freeifaddrs (list);
+    return any;
+}
+
 class Tap final : private juce::Thread
 {
 public:
@@ -140,6 +162,7 @@ public:
                 st[i].group = unicast ? host : "239.69." + juce::String (last) + "." + juce::String (i + 1);
             }
         }
+        dest = host;
         startThread();
         logLine (juce::String (rtp ? "aes67: RTP " : "vban: sending ") + (mode == Outputs ? "OUTPUTS (SP16-OUTS, 8 ch)" : "TRACKS (SP16-MASTER + 4 x 8 ch)")
                  + " to " + (rtp ? st[0].group + (nst > 1 ? " .." : "") : host) + ":" + juce::String (udpPort) + ", 44.1 kHz 24-bit");
@@ -230,7 +253,7 @@ private:
     }
     void run() override
     {
-        thread_role ("worker");
+        thread_role ("netaudio");
         uint8_t pkt[kHeader + kMaxData];
         while (! threadShouldExit())
         {
@@ -256,13 +279,45 @@ private:
                             }
                     }
                     s.fifo->finishedRead (as + bs);
-                    socket->write (rtp ? s.group : host, udpPort, pkt, hdr + s.nbs * s.ch * 3);
+                    if (socket->write (rtp ? s.group : dest, udpPort, pkt, hdr + s.nbs * s.ch * 3) < 0) writeFailed();
                     sent.fetch_add (1, std::memory_order_relaxed);
                 }
             }
             if (rtp) announce();
+            route();
             wait (1);
         }
+    }
+    // where packets go, rechecked every 2 s (the address can arrive later by DHCP): broadcast = the subnet's own
+    // broadcast; multicast leaves by the wired port (IP_MULTICAST_IF), TTL 16
+    juce::String dest, ifAddr;
+    double lastRoute = -1e9;
+    int fails = 0;
+    void route()
+    {
+        const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
+        if (now - lastRoute < 2.0) return;
+        lastRoute = now;
+        juce::String d = host;
+        if (host == "255.255.255.255") { const auto b = subnetBroadcast(); if (b.isNotEmpty()) d = b; }
+        const auto me = localAddress();
+        if (d != dest || me != ifAddr)
+        {
+            dest = d; ifAddr = me;
+            if (me.isNotEmpty())
+            {
+                in_addr ia; inet_pton (AF_INET, me.toRawUTF8(), &ia);
+                const int fd = socket->getRawSocketHandle();
+                setsockopt (fd, IPPROTO_IP, IP_MULTICAST_IF, &ia, sizeof ia);
+                const unsigned char ttl = 16; setsockopt (fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+                local = me;
+            }
+            logLine ("vban: route: " + (rtp ? juce::String ("multicast via ") + (me.isEmpty() ? "default" : me) : "to " + dest) + ", from " + me);
+        }
+    }
+    void writeFailed()
+    {
+        if (fails++ % 20000 == 0) logLine ("vban: send failed (" + juce::String (std::strerror (errno)) + "), " + juce::String (fails) + " so far");
     }
     // [aes67] SAP: every stream's SDP every 30 s (and at once)
     void announce()
@@ -276,7 +331,7 @@ private:
             const auto& s = st[i];
             const auto text = aes67::sdp (s.name, s.ssrc, from, s.group.toStdString(), udpPort, s.ch, 44100);
             const auto pk = aes67::sap ((uint16_t) (s.ssrc & 0xffff), from, text);
-            socket->write ("239.255.255.255", aes67::kSapPort, pk.data(), (int) pk.size());
+            if (socket->write ("239.255.255.255", aes67::kSapPort, pk.data(), (int) pk.size()) < 0) writeFailed();
         }
     }
 };

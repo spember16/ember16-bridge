@@ -8,6 +8,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <vector>
 #include <memory>
@@ -40,6 +41,20 @@ inline float sampleAt (const uint8_t* d, int type, int i)
     if (type == 1) { const int16_t v = (int16_t) (d[i * 2] | d[i * 2 + 1] << 8); return (float) v / 32768.0f; }
     if (type == 2) { int32_t v = d[i * 3] | d[i * 3 + 1] << 8 | d[i * 3 + 2] << 16; if (v & 0x800000) v -= 0x1000000; return (float) v / 8388608.0f; }
     float f; std::memcpy (&f, d + i * 4, 4); return f;
+}
+
+// VBAN SERVICE identification reply (spec rev 13: sub-protocol 0x60, function 0x80 = reply, service 0, PING0 payload
+// of 676 bytes; DeviceName @164, ManufacturerName @228, ApplicationName @292, HostName @356 in the payload)
+inline std::vector<uint8_t> pingReply (const uint8_t* request)
+{
+    std::vector<uint8_t> v (28 + 676, 0);
+    std::memcpy (v.data(), request, 28);
+    v[5] = 0x80;
+    std::memcpy (v.data() + 8, "VBAN Service\0\0\0\0", 16);
+    uint8_t* q = v.data() + 28;
+    auto put = [q] (int off, const juce::String& t) { const auto u = t.toStdString(); std::memcpy (q + off, u.data(), std::min<size_t> (63, u.size())); };
+    put (164, "EMBER16 Bridge"); put (228, "EMBER16"); put (292, "EMBER16 Bridge"); put (356, juce::SystemStats::getComputerName());
+    return v;
 }
 
 // [aes67] what a SAP announcement's SDP says about a stream (EMBER16: s=SP16-..., L24, one group per stream)
@@ -399,6 +414,12 @@ private:
             if (socket.waitUntilReady (true, 100) != 1) continue;
             juce::String ip; int port = 0;
             const int n = socket.read (buf, (int) sizeof buf, false, ip, port);
+            if (n >= 28 && std::memcmp (buf, "VBAN", 4) == 0 && (buf[4] & 0xe0) == 0x60 && buf[5] == 0 && buf[6] == 0)
+            {   // VBAN identification ping (EMBER16 UTILITY > SEND TO lists who answers): reply with our name
+                const auto r = pingReply (buf);
+                socket.write (ip, port, r.data(), (int) r.size());
+                continue;
+            }
             PacketInfo p;
             if (n <= 0 || ! parse (buf, n, p)) continue;
             std::shared_ptr<Stream> s;

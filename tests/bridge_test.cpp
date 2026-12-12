@@ -5,6 +5,7 @@
 #include <cmath>
 #include "../Source/Receiver.h"
 #include "vban_send.h"
+#include "vban_find.h"   // a copy of EMBER16's SEND TO finder (juce/app/NetFind.h)
 
 static int fails = 0;
 static void check (bool ok, const char* what) { std::printf ("%s %s\n", ok ? "ok  " : "FAIL", what); if (! ok) ++fails; }
@@ -139,6 +140,27 @@ int main()
             char b[100]; std::snprintf (b, sizeof b, "and plays it (peak %.2f of 0.30)", peakOut);
             check (peakOut > 0.25f && peakOut < 0.35f, b);
         }
+    }
+    {   // EMBER16's SEND TO list: the Bridge answers a VBAN identification ping with its name (as Voicemeeter does)
+        bridge::Receiver rx (16980);
+        juce::DatagramSocket q (false);
+        q.bindToPort (0);
+        uint8_t rq[28]; netfind::pingRequest (rq, 7);
+        q.write ("127.0.0.1", 16980, rq, 28);
+        uint8_t buf[2048]; int n = 0; juce::String ip; int port = 0;
+        if (q.waitUntilReady (true, 1000) == 1) n = q.read (buf, (int) sizeof buf, false, ip, port);
+        netfind::Finder f;
+        f.add ("10.0.0.9", buf, n);
+        const auto l = f.list();
+        const bool ok = n == 28 + 676 && l.size() == 1 && l[0].apps == "BRIDGE"
+                        && l[0].host == juce::SystemStats::getComputerName().toUpperCase();
+        char b[200]; std::snprintf (b, sizeof b, "the Bridge answers EMBER16's SEND TO ping: %d bytes, listed as \"%s (%s)\"", n,
+                                    l.empty() ? "?" : l[0].host.toRawUTF8(), l.empty() ? "?" : l[0].apps.toRawUTF8());
+        check (ok, b);
+        // a Voicemeeter-style reply (same layout) is listed as VOICEMEETER, and both on one computer join up
+        auto vm = netfind::pingReply (1, "Voicemeeter Banana", "Voicemeeter Banana", "studio-pc");
+        f.add ("10.0.0.9", vm.data(), (int) vm.size());
+        check (f.list().size() == 1 && f.list()[0].apps == "BRIDGE + VOICEMEETER", "Voicemeeter on the same computer: one entry, BRIDGE + VOICEMEETER");
     }
     std::printf ("bridge_test: %s\n", fails ? (juce::String (fails) + " failed").toRawUTF8() : "all passed");
     return fails ? 1 : 0;
