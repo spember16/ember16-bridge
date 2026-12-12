@@ -144,8 +144,9 @@ private:
             layoutRows(); repaint();
         }
         for (auto& r : rows) r->tick();
-        // testing: EMBER16_BRIDGE_SNAPSHOT=<file.png> saves a picture of the window after 6 s
-        if (++ticks == 120)
+        // testing: EMBER16_BRIDGE_SNAPSHOT=<file.png> saves a picture of the window after EMBER16_BRIDGE_SNAPSHOT_SECS (6) s
+        static const int snapAt = 20 * juce::jmax (1, juce::SystemStats::getEnvironmentVariable ("EMBER16_BRIDGE_SNAPSHOT_SECS", "6").getIntValue());
+        if (++ticks == snapAt)
             if (const auto f = juce::SystemStats::getEnvironmentVariable ("EMBER16_BRIDGE_SNAPSHOT", {}); f.isNotEmpty())
             {
                 juce::FileOutputStream o { juce::File (f) };

@@ -2,7 +2,7 @@
 // usage: fake_sp16 [seconds] [tracks] [host]
 #include <JuceHeader.h>
 #include <cmath>
-#include "../../sp16-app/juce/app/Vban.h"
+#include "vban_send.h"   // a copy of EMBER16's sender (juce/app/Vban.h in the EMBER16 source), for testing
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;

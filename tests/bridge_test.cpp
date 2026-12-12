@@ -80,6 +80,31 @@ int main()
     run (+100.0, false, "SP-16 100 ppm fast");
     run (-100.0, false, "SP-16 100 ppm slow");
     run (+50.0, true, "packet loss");
+    {   // one SP-16, two streams (8 ch in 48-sample packets, 2 ch in 224-sample packets), the same tone, 60 s, +100 ppm:
+        // the follower plays sample-aligned with the leader all the way (multitrack stems line up)
+        auto lead = std::make_shared<bridge::Stream> ("SP16-OUTS", "10.0.0.2", 8, 44100);
+        auto fol = std::make_shared<bridge::Stream> ("SP16-MASTER", "10.0.0.2", 2, 44100);
+        fol->leader = lead.get(); fol->leaderHold = lead;
+        const double sendRate = 44100.0 * 1.0001, outRate = 48000.0;
+        double ph8 = 0, ph2 = 0, sendT8 = 0, sendT2 = 0, t = 0; uint32_t f8 = 0, f2 = 0;
+        const double inc = 2.0 * juce::MathConstants<double>::pi * 300.0 / 44100.0;
+        std::vector<float> o8 (256), o2 (256); float* out8[8] {}; out8[0] = o8.data(); float* out2[2] {}; out2[0] = o2.data();
+        double worst = 0, liveAt = -1, worstT = 0; int worstI = 0; bool started = false;
+        for (int b = 0; b < (int) (60.0 * outRate / 256); ++b)
+        {
+            t += 256.0 / outRate;
+            while (sendT8 <= t) { auto p = packet (48, 8, f8, ph8, inc); bridge::PacketInfo pi; bridge::parse (p.data(), (int) p.size(), pi); lead->push (pi); ++f8; sendT8 += 48.0 / sendRate; }
+            while (sendT2 <= t) { auto p = packet (224, 2, f2, ph2, inc); bridge::PacketInfo pi; bridge::parse (p.data(), (int) p.size(), pi); std::memcpy (pi.name, "SP16-MASTER", 12); fol->push (pi); ++f2; sendT2 += 224.0 / sendRate; }
+            std::fill (o8.begin(), o8.end(), 0.0f); std::fill (o2.begin(), o2.end(), 0.0f);
+            lead->pull (out8, 8, 256, outRate, 10.0);
+            fol->pull (out2, 2, 256, outRate, 10.0);
+            if (fol->live.load() && liveAt < 0) liveAt = t;
+            if (liveAt >= 0 && t > liveAt + 1.0) { started = true; for (int i = 0; i < 256; ++i) { const double d = std::abs (o8[(size_t) i] - o2[(size_t) i]); if (d > worst) { worst = d; worstT = t; worstI = i; } } }
+        }
+        char b[160]; std::snprintf (b, sizeof b, "two streams from one SP-16 stay sample-aligned for 60 s (largest difference %.5f, positions %lld / %lld)",
+                                    worst, (long long) lead->readPos.load(), (long long) fol->readPos.load());
+        check (started && worst < 0.01 && std::llabs (lead->readPos.load() - fol->readPos.load()) <= 2, b);
+    }
     {   // audio arriving before the device starts: playback starts at the target, not seconds late
         bridge::Stream s ("SP16-OUTS", "10.0.0.2", 8, 44100);
         double ph = 0;

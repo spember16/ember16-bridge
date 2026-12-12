@@ -56,6 +56,16 @@ public:
     const int channels, inRate;
     std::atomic<int> outFirst { 0 };          // first output channel (0-based) this stream plays on
     std::atomic<bool> enabled { true };
+    // one clock per SP-16: the first stream from a sender leads (its fill steers the ratio); the others from that sender
+    // use the leader's ratio and start at the leader's sample position, so every stream stays sample-aligned (stems
+    // line up with each other and with the master). Positions are sender sample indexes: frame counter x packet size
+    // (EMBER16 starts every stream's counter at 0 together).
+    Stream* leader = nullptr;                 // set once, before the stream is visible to the audio thread
+    std::shared_ptr<Stream> leaderHold;       // keeps the leader alive while this follower uses it
+    std::atomic<juce::int64> readPos { 0 };   // sender sample index of the next frame the resampler reads
+    std::atomic<juce::int64> blockPos { 0 };  // readPos at the start of this audio block (followers align to it)
+    std::atomic<double> adjShared { 0.0 };    // this stream's steering (leaders publish it)
+    std::atomic<bool> live { false };         // playing (not filling)
 
     // network thread
     void push (const PacketInfo& p)
@@ -84,6 +94,7 @@ public:
                 }
         }
         fifo->finishedWrite (p.samples);
+        writePos.store ((juce::int64) (p.frame + 1) * p.samples);           // after the samples are in
         packets.fetch_add (1);
         lastPacketMs.store (juce::Time::getMillisecondCounter());
     }
@@ -95,13 +106,26 @@ public:
         // frames of input to keep buffered: the chosen latency, never under two device blocks + a packet
         const double target = juce::jmax (targetMs * 0.001 * inRate, 2.0 * n * inRate / outRate + 48.0);
         int ready = fifo->getNumReady();
+        Stream* const lead = leader != nullptr && leader->live.load() ? leader : nullptr;
+        if (! running && lead == nullptr && leader != nullptr && leader->alive()) return;   // wait for the leader to play
         if (! running)
-        {   // (re)start once the buffer holds the target, skipping what piled up before (audio starts at the target)
-            if (ready < (int) target) return;
-            skip (ready - (int) target); ready = (int) target;
+        {
+            if (lead != nullptr)
+            {   // a follower starts at the leader's position: sample-aligned with it from the first block
+                const juce::int64 want = lead->blockPos.load(), mine = writePos.load() - ready;
+                if (want < mine || want - mine > ready - 64) return;    // not there yet / not enough queued: wait
+                skip ((int) (want - mine)); ready -= (int) (want - mine); rpos = want;
+            }
+            else
+            {   // (re)start once the buffer holds the target, skipping what piled up before (audio starts at the target)
+                if (ready < (int) target) return;
+                skip (ready - (int) target); ready = (int) target;
+                rpos = writePos.load() - ready;
+            }
             running = true; integ = 0.0; smooth = -1.0; for (auto& i : interp) i.reset();
+            live.store (true);
         }
-        else if (ready > (int) (3.0 * target) + 4096)
+        else if (lead == nullptr && ready > (int) (3.0 * target) + 4096)
         {   // far too much (the computer stalled, or the latency was lowered): back to the target at once
             skip (ready - (int) target); ready = (int) target; integ = 0.0; smooth = -1.0; resyncs.fetch_add (1);
         }
@@ -111,12 +135,17 @@ public:
         smooth = smooth < 0.0 ? (double) ready : smooth + k * ((double) ready - smooth);
         const double err = (smooth - target) / juce::jmax (1.0, target);
         integ = juce::jlimit (-2.0, 2.0, integ + err * n / outRate);
-        const double adj = juce::jlimit (-0.005, 0.005, 0.004 * err + 0.002 * integ);
+        double adj = juce::jlimit (-0.005, 0.005, 0.004 * err + 0.002 * integ);
+        if (lead != nullptr)                                                 // follower: the leader's clock, plus a tiny
+            adj = lead->adjShared.load()                                     // pull towards its position (sub-sample drift)
+                  + juce::jlimit (-0.0002, 0.0002, 0.00002 * (double) (lead->blockPos.load() - rpos));
+        adjShared.store (adj);
+        blockPos.store (rpos);
         ratio = (double) inRate / outRate * (1.0 + adj);
         ratioPpm.store ((float) (adj * 1e6));
         fillMs.store ((float) (ready * 1000.0 / inRate));
         const int need = (int) std::ceil (ratio * n) + 8;
-        if (ready < need) { running = false; underruns.fetch_add (1); return; }  // empty: silence, refill
+        if (ready < need) { running = false; live.store (false); underruns.fetch_add (1); return; }  // empty: silence, refill
         int a, as, b, bs;
         fifo->prepareToRead (need, a, as, b, bs);
         for (int c = 0; c < channels; ++c)
@@ -139,6 +168,7 @@ public:
             if (oc >= 0 && oc < nOutCh && out[oc] != nullptr) for (int i = 0; i < n; ++i) out[oc][i] += tmp[i];
         }
         fifo->finishedRead (juce::jlimit (0, as + bs, used));
+        rpos += used; readPos.store (rpos);
     }
 
     // UI
@@ -157,6 +187,8 @@ private:
     std::atomic<float> peak[16] {};
     bool havePrev = false; uint32_t prevFrame = 0;
     bool running = false;
+    juce::int64 rpos = 0;
+    std::atomic<juce::int64> writePos { 0 };
     double ratio = 1.0, integ = 0.0, smooth = -1.0;
     void skip (int frames)
     {
@@ -237,6 +269,7 @@ private:
                     int first = 0;
                     for (auto& x : list) if (x != s) first = juce::jmax (first, x->outFirst.load() + x->channels);
                     auto ns = std::make_shared<Stream> (juce::String (p.name), ip, p.channels, p.rate);
+                    for (auto& x : list) if (x != s && x->from == ip && x->leader == nullptr) { ns->leader = x.get(); ns->leaderHold = x; break; }   // one clock per sender
                     ns->outFirst.store (s != nullptr ? s->outFirst.load() : first);   // new streams lay out side by side
                     if (s != nullptr) std::replace (list.begin(), list.end(), s, ns); else list.push_back (ns);
                     ++version;
