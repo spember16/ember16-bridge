@@ -1,4 +1,4 @@
-// EMBER16 Bridge: receives the SP-16's network audio (VBAN streams from EMBER16 > UTILITY > NETWORK AUDIO) and plays
+// EMBERLINE Bridge: receives the SP-16's network audio (VBAN streams from EMBER16 > UTILITY > NETWORK AUDIO) and plays
 // it on a computer's audio device with a small, steady delay.
 // VBAN has no shared clock: the SP-16's crystal and the computer's audio device run at slightly different speeds (and
 // usually at different rates, 44.1 vs 48 kHz). Each stream keeps a jitter buffer and is resampled continuously; a
@@ -53,7 +53,7 @@ inline std::vector<uint8_t> pingReply (const uint8_t* request)
     std::memcpy (v.data() + 8, "VBAN Service\0\0\0\0", 16);
     uint8_t* q = v.data() + 28;
     auto put = [q] (int off, const juce::String& t) { const auto u = t.toStdString(); std::memcpy (q + off, u.data(), std::min<size_t> (63, u.size())); };
-    put (164, "EMBER16 Bridge"); put (228, "EMBER16"); put (292, "EMBER16 Bridge"); put (356, juce::SystemStats::getComputerName());
+    put (164, "EMBERLINE Bridge"); put (228, "EMBER16"); put (292, "EMBERLINE Bridge"); put (356, juce::SystemStats::getComputerName());
     return v;
 }
 

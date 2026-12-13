@@ -1,4 +1,4 @@
-// EMBER16 Bridge: a desktop app that receives the SP-16's network audio (EMBER16 > UTILITY > NETWORK AUDIO > VBAN SEND)
+// EMBERLINE Bridge (EMBERLINE = EMBER16 network audio over VBAN): a desktop app that receives the SP-16's network audio (EMBER16 > UTILITY > NETWORK AUDIO > VBAN SEND)
 // and plays it on the chosen audio device: an interface, or a virtual cable (BlackHole on Mac, VB-Cable on Windows,
 // Voicemeeter's inputs) so a DAW can record each stream's channels. Licence: AGPL-3.0, as EMBER16.
 #include <JuceHeader.h>
@@ -90,7 +90,7 @@ public:
     {
         g.fillAll (ui::bg);
         g.setColour (ui::ember); g.fillRect (24, 22, 6, 28);
-        g.setColour (ui::text); g.setFont (juce::FontOptions (26.0f, juce::Font::bold)); g.drawText ("EMBER16 Bridge", 40, 18, 400, 34, juce::Justification::left);
+        g.setColour (ui::text); g.setFont (juce::FontOptions (26.0f, juce::Font::bold)); g.drawText ("EMBERLINE Bridge", 40, 18, 400, 34, juce::Justification::left);
         g.setColour (ui::dim); g.setFont (juce::FontOptions (13.0f));
         g.drawText (rx.listening() ? "Listening for the SP-16: VBAN on port " + juce::String (rx.port()) + (rx.rtpListening() ? ", AES67 (RTP 5004, SAP announcements)" : ", AES67 port 5004 busy")
                                    : "Port " + juce::String (rx.port()) + " is in use: close Voicemeeter's VBAN input or other VBAN apps",
@@ -167,7 +167,7 @@ private:
 class BridgeApp final : public juce::JUCEApplication
 {
 public:
-    const juce::String getApplicationName() override { return "EMBER16 Bridge"; }
+    const juce::String getApplicationName() override { return "EMBERLINE Bridge"; }
     const juce::String getApplicationVersion() override { return "0.1.0"; }
     void initialise (const juce::String&) override
     {
@@ -184,7 +184,7 @@ public:
 private:
     struct Window final : juce::DocumentWindow
     {
-        Window() : juce::DocumentWindow ("EMBER16 Bridge", ui::bg, juce::DocumentWindow::allButtons) {}
+        Window() : juce::DocumentWindow ("EMBERLINE Bridge", ui::bg, juce::DocumentWindow::allButtons) {}
         void closeButtonPressed() override { juce::JUCEApplication::getInstance()->systemRequestedQuit(); }
     };
     std::unique_ptr<Window> window;

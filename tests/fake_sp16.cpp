@@ -1,4 +1,4 @@
-// a fake SP-16 for trying EMBER16 Bridge: sends VBAN like EMBER16 (OUTPUTS: SP16-OUTS 8 ch, or TRACKS) in real time
+// a fake SP-16 for trying EMBERLINE Bridge: sends VBAN like EMBER16 (OUTPUTS: SP16-OUTS 8 ch, or TRACKS) in real time
 // usage: fake_sp16 [seconds] [tracks] [host]
 #include <JuceHeader.h>
 #include <cmath>

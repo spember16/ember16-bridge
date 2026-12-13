@@ -22,14 +22,14 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: "Package the macOS app (zipped so it keeps its permissions)"
         if: runner.os == 'macOS'
-        run: cd build/Ember16Bridge_artefacts/Release && ditto -c -k --keepParent "EMBER16 Bridge.app" EMBER16-Bridge-macOS.zip
+        run: cd build/Ember16Bridge_artefacts/Release && ditto -c -k --keepParent "EMBERLINE Bridge.app" EMBERLINE-Bridge-macOS.zip
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
-          name: EMBER16-Bridge-macOS
-          path: build/Ember16Bridge_artefacts/Release/EMBER16-Bridge-macOS.zip
+          name: EMBERLINE-Bridge-macOS
+          path: build/Ember16Bridge_artefacts/Release/EMBERLINE-Bridge-macOS.zip
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: EMBER16-Bridge-Windows
+          name: EMBERLINE-Bridge-Windows
           path: build/Ember16Bridge_artefacts/Release/*.exe

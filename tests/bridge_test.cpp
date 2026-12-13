@@ -1,4 +1,4 @@
-// EMBER16 Bridge: the receiver core with a simulated SP-16 (VBAN 8 ch, 24-bit, 44.1 kHz) whose clock runs fast or
+// EMBERLINE Bridge: the receiver core with a simulated SP-16 (VBAN 8 ch, 24-bit, 44.1 kHz) whose clock runs fast or
 // slow against a 48 kHz device: the buffer settles at the target, no dropouts, the tone stays clean; packet loss.
 #include <JuceHeader.h>
 #include <cstdio>
