@@ -162,6 +162,61 @@ int main()
         f.add ("10.0.0.9", vm.data(), (int) vm.size());
         check (f.list().size() == 1 && f.list()[0].apps == "BRIDGE + VOICEMEETER", "Voicemeeter on the same computer: one entry, BRIDGE + VOICEMEETER");
     }
+    {   // [routing] per-track outputs, mute, mono fold (an 8-ch stream = 4 stereo pairs)
+        bridge::Stream s ("SP16-T01-04", "10.0.0.2", 8, 44100);
+        s.outFirst.store (0);
+        s.pairOut[1].store (10);                                    // track 2 -> outputs 11-12
+        s.pairGain[2].store (0.0f);                                 // track 3 muted
+        s.pairOut[3].store (14); s.pairMono[3].store (true);        // track 4 -> output 15, mono
+        double phase = 0.0; uint32_t frame = 0;
+        std::vector<std::vector<float>> o (16, std::vector<float> (256));
+        float* out[16]; for (int c = 0; c < 16; ++c) out[c] = o[(size_t) c].data();
+        float pk[16] {};
+        for (int b = 0; b < 400; ++b)
+        {
+            for (int k = 0; k < 6; ++k) { auto p = packet (48, 8, frame++, phase, 0.06); bridge::PacketInfo pi; if (bridge::parse (p.data(), (int) p.size(), pi)) s.push (pi); }
+            for (auto& v : o) std::fill (v.begin(), v.end(), 0.0f);
+            s.pull (out, 16, 256, 48000.0, 10.0);
+            if (b > 100) for (int c = 0; c < 16; ++c) for (float v : o[(size_t) c]) pk[c] = std::max (pk[c], std::abs (v));
+        }
+        const bool ok = pk[0] > 0.4f && pk[1] > 0.4f && pk[2] < 1e-6f && pk[3] < 1e-6f && pk[10] > 0.4f && pk[11] > 0.4f
+                        && pk[4] < 1e-6f && pk[5] < 1e-6f && pk[6] < 1e-6f && pk[7] < 1e-6f && pk[14] > 0.4f && pk[15] < 1e-6f;
+        char b[200]; std::snprintf (b, sizeof b, "routing: track 1 -> 1-2, track 2 -> 11-12, track 3 muted, track 4 mono -> 15 (peaks %.2f %.2f %.2f %.2f %.2f)", pk[0], pk[10], pk[4], pk[14], pk[15]);
+        check (ok, b);
+    }
+    {   // [record] the take gets the raw input (44.1 kHz) and keeps its timeline through a gap
+        struct Count final : bridge::Stream::RecSink { long frames = 0; float peak = 0; void write (const float* const* ch, int, int n) override { frames += n; for (int i = 0; i < n; ++i) peak = std::max (peak, std::abs (ch[0][i])); } } sink;
+        bridge::Stream s ("SP16-MASTER", "10.0.0.2", 2, 44100);
+        s.recNow = &sink;
+        double phase = 0.0, sendAcc = 0.0; uint32_t frame = 0;
+        std::vector<float> o0 (256), o1 (256); float* out[2] = { o0.data(), o1.data() };
+        const int blocks = (int) (10.0 * 48000 / 256);
+        for (int b = 0; b < blocks; ++b)
+        {
+            const bool gap = b > blocks / 2 && b < blocks / 2 + 60;       // ~0.3 s with no packets
+            sendAcc += 256.0 * 44100.0 / 48000.0 / 48.0;                   // packets due this block at 44.1 kHz
+            for (; sendAcc >= 1.0; sendAcc -= 1.0)
+                if (! gap) { auto p = packet (48, 2, frame, phase, 0.06); std::memcpy (p.data() + 8, "SP16-MASTER\0\0\0\0\0", 16); bridge::PacketInfo pi; if (bridge::parse (p.data(), (int) p.size(), pi)) s.push (pi); ++frame; }
+                else ++frame;
+            s.pull (out, 2, 256, 48000.0, 10.0);
+        }
+        const double want = blocks * 256.0 * 44100.0 / 48000.0;
+        char b[200]; std::snprintf (b, sizeof b, "record: %ld frames written for %.0f expected (44.1 kHz, gap kept as silence), peak %.2f", sink.frames, want, sink.peak);
+        check (std::abs ((double) sink.frames - want) < 0.002 * want && sink.peak > 0.4f, b);
+    }
+    {   // [pick] lock to one SP-16: other senders are heard (for the list) but not played
+        bridge::Receiver rx (16981);
+        rx.setOnlyFrom ("10.9.9.9");
+        juce::DatagramSocket tx (false); tx.bindToPort (0);
+        double phase = 0.0;
+        for (uint32_t f = 0; f < 20; ++f) { auto p = packet (48, 8, f, phase, 0.06); tx.write ("127.0.0.1", 16981, p.data(), (int) p.size()); juce::Thread::sleep (2); }
+        juce::Thread::sleep (100);
+        const bool heard = ! rx.senders().empty() && rx.senders()[0].first == "127.0.0.1", none = rx.streams().empty();
+        rx.setOnlyFrom ("");
+        for (uint32_t f = 20; f < 40; ++f) { auto p = packet (48, 8, f, phase, 0.06); tx.write ("127.0.0.1", 16981, p.data(), (int) p.size()); juce::Thread::sleep (2); }
+        juce::Thread::sleep (100);
+        check (heard && none && rx.streams().size() == 1, "pick: locked to another SP-16 = not played but listed; any SP-16 = played");
+    }
     std::printf ("bridge_test: %s\n", fails ? (juce::String (fails) + " failed").toRawUTF8() : "all passed");
     return fails ? 1 : 0;
 }

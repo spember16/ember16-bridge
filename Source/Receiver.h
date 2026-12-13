@@ -13,6 +13,7 @@
 #include <vector>
 #include <memory>
 #include <map>
+#include <algorithm>
 
 namespace bridge
 {
@@ -96,11 +97,27 @@ public:
         fifo = std::make_unique<juce::AbstractFifo> (kCap);
         interp.resize ((size_t) ch);
         scratchIn.assign ((size_t) ch, std::vector<float> (kScratch));
+        scratchOut.assign ((size_t) ch, std::vector<float> (kMaxOut));
+        zeros.assign ((size_t) kScratch, 0.0f);
+        for (int p = 0; p < kPairs; ++p) { pairOut[p].store (kFollow); pairMono[p].store (false); pairGain[p].store (1.0f); }
     }
     const juce::String name, from;
     const int channels, inRate;
     std::atomic<int> outFirst { 0 };          // first output channel (0-based) this stream plays on
     std::atomic<bool> enabled { true };
+    // [routing] per stereo pair (one SP-16 track, or one output pair): the output channel its left side plays on
+    // (-1 = not played, kFollow = outFirst + 2 x pair), mono = (L + R) / 2 onto that one output, gain = mute / solo (UI)
+    static constexpr int kPairs = 8, kFollow = -1000;
+    std::atomic<int> pairOut[kPairs];
+    std::atomic<bool> pairMono[kPairs];
+    std::atomic<float> pairGain[kPairs];
+    int pairs() const { return juce::jmin (kPairs, (channels + 1) / 2); }
+    int pairDest (int p) const { const int v = pairOut[p].load(); return v == kFollow ? outFirst.load() + 2 * p : v; }
+    // [record] where this stream's take goes: the raw input samples (inRate, before resampling), so the files are the
+    // SP-16's own audio. The receiver moves recPending to recNow at one block start for every stream (aligned takes).
+    struct RecSink { virtual ~RecSink() = default; virtual void write (const float* const* ch, int numCh, int n) = 0; };
+    std::atomic<RecSink*> recPending { nullptr };
+    RecSink* recNow = nullptr;                // audio thread only
     // one clock per SP-16: the first stream from a sender leads (its fill steers the ratio); the others from that sender
     // use the leader's ratio and start at the leader's sample position, so every stream stays sample-aligned (stems
     // line up with each other and with the master). Positions are sender sample indexes: frame counter x packet size
@@ -183,23 +200,24 @@ public:
     // audio thread: n output frames at outRate into out[firstCh .. firstCh + channels) (added), target latency in ms
     void pull (float* const* out, int nOutCh, int n, double outRate, double targetMs)
     {
-        if (! enabled.load() || n <= 0 || n > kMaxOut) return;
+        if (n <= 0 || n > kMaxOut) return;
+        if (! enabled.load()) { recSilence (n, outRate); return; }
         // frames of input to keep buffered: the chosen latency, never under two device blocks + a packet
         const double target = juce::jmax (targetMs * 0.001 * inRate, 2.0 * n * inRate / outRate + 48.0);
         int ready = fifo->getNumReady();
         Stream* const lead = leader != nullptr && leader->live.load() ? leader : nullptr;
-        if (! running && lead == nullptr && leader != nullptr && leader->alive()) return;   // wait for the leader to play
+        if (! running && lead == nullptr && leader != nullptr && leader->alive()) { recSilence (n, outRate); return; }   // wait for the leader
         if (! running)
         {
             if (lead != nullptr)
             {   // a follower starts at the leader's position: sample-aligned with it from the first block
                 const juce::int64 want = lead->blockPos.load(), mine = writePos.load() - ready;
-                if (want < mine || want - mine > ready - 64) return;    // not there yet / not enough queued: wait
+                if (want < mine || want - mine > ready - 64) { recSilence (n, outRate); return; }    // not there yet: wait
                 skip ((int) (want - mine)); ready -= (int) (want - mine); rpos = want;
             }
             else
             {   // (re)start once the buffer holds the target, skipping what piled up before (audio starts at the target)
-                if (ready < (int) target) return;
+                if (ready < (int) target) { recSilence (n, outRate); return; }
                 skip (ready - (int) target); ready = (int) target;
                 rpos = writePos.load() - ready;
             }
@@ -226,7 +244,7 @@ public:
         ratioPpm.store ((float) (adj * 1e6));
         fillMs.store ((float) (ready * 1000.0 / inRate));
         const int need = (int) std::ceil (ratio * n) + 8;
-        if (ready < need) { running = false; live.store (false); underruns.fetch_add (1); return; }  // empty: silence, refill
+        if (ready < need) { running = false; live.store (false); underruns.fetch_add (1); recSilence (n, outRate); return; }  // empty: refill
         int a, as, b, bs;
         fifo->prepareToRead (need, a, as, b, bs);
         for (int c = 0; c < channels; ++c)
@@ -240,15 +258,33 @@ public:
             }
         }
         int used = 0;
-        const int first = outFirst.load();
-        for (int c = 0; c < channels; ++c)
+        for (int c = 0; c < channels; ++c) used = interp[(size_t) c].process (ratio, scratchIn[(size_t) c].data(), scratchOut[(size_t) c].data(), n);
+        used = juce::jlimit (0, as + bs, used);
+        if (recNow != nullptr && used > 0)
         {
-            float tmp[kMaxOut];
-            used = interp[(size_t) c].process (ratio, scratchIn[(size_t) c].data(), tmp, n);
-            const int oc = first + c;
-            if (oc >= 0 && oc < nOutCh && out[oc] != nullptr) for (int i = 0; i < n; ++i) out[oc][i] += tmp[i];
+            const float* rp[16];
+            for (int c = 0; c < channels && c < 16; ++c) rp[c] = scratchIn[(size_t) c].data();
+            recNow->write (rp, juce::jmin (channels, 16), used);
         }
-        fifo->finishedRead (juce::jlimit (0, as + bs, used));
+        for (int p = 0; p < pairs(); ++p)
+        {
+            const float g = pairGain[p].load();
+            const int d = pairDest (p), l = 2 * p, r = juce::jmin (channels - 1, 2 * p + 1);
+            if (g <= 0.0f || d < 0) continue;
+            const float* L = scratchOut[(size_t) l].data();
+            const float* R = scratchOut[(size_t) r].data();
+            if (pairMono[p].load() || l == r)
+            {
+                const float k = l == r ? g : 0.5f * g;
+                if (d < nOutCh && out[d] != nullptr) for (int i = 0; i < n; ++i) out[d][i] += k * (L[i] + (l == r ? 0.0f : R[i]));
+            }
+            else
+            {
+                if (d < nOutCh && out[d] != nullptr) for (int i = 0; i < n; ++i) out[d][i] += g * L[i];
+                if (d + 1 < nOutCh && out[d + 1] != nullptr) for (int i = 0; i < n; ++i) out[d + 1][i] += g * R[i];
+            }
+        }
+        fifo->finishedRead (used);
         rpos += used; readPos.store (rpos);
     }
 
@@ -264,7 +300,22 @@ private:
     std::vector<float> ring;
     std::unique_ptr<juce::AbstractFifo> fifo;
     std::vector<juce::WindowedSincInterpolator> interp;
-    std::vector<std::vector<float>> scratchIn;
+    std::vector<std::vector<float>> scratchIn, scratchOut;
+    std::vector<float> zeros;
+    double recFrac = 0.0;
+    // [record] a block with no audio still advances the take (silence of the input frames it stands for), so every
+    // file of a take keeps the same timeline
+    void recSilence (int n, double outRate)
+    {
+        if (recNow == nullptr) return;
+        recFrac += (double) n * inRate / outRate;
+        const int k = juce::jmin ((int) recFrac, (int) zeros.size());
+        recFrac -= k;
+        if (k <= 0) return;
+        const float* zp[16];
+        for (int c = 0; c < 16; ++c) zp[c] = zeros.data();
+        recNow->write (zp, juce::jmin (channels, 16), k);
+    }
     std::atomic<float> peak[16] {};
     bool havePrev = false; uint32_t prevFrame = 0;
     bool running = false;
@@ -315,12 +366,45 @@ public:
 
     std::vector<std::shared_ptr<Stream>> streams() const { const std::lock_guard<std::mutex> g (lock); return list; }
 
+    // [pick] only this sender's streams ("" = every SP-16); streams from others are dropped from the list
+    void setOnlyFrom (const juce::String& ip)
+    {
+        const std::lock_guard<std::mutex> g (lock);
+        onlyFrom = ip;
+        if (ip.isEmpty()) return;
+        const auto before = list.size();
+        list.erase (std::remove_if (list.begin(), list.end(), [&] (const std::shared_ptr<Stream>& x) { return x->from != ip; }), list.end());
+        if (list.size() != before) ++version;
+    }
+    juce::String getOnlyFrom() const { const std::lock_guard<std::mutex> g (lock); return onlyFrom; }
+    // every sender heard (ip, last packet time in ms), for the picker
+    std::vector<std::pair<juce::String, juce::uint32>> senders() const
+    {
+        const std::lock_guard<std::mutex> g (lock);
+        return { seen.begin(), seen.end() };
+    }
+
+    // [record] UI thread: give each stream its recPending sink first, then ask; recording() turns true / false once
+    // the audio thread has switched every stream at one block start
+    void requestRecord (bool on) { recRequest.store (on); }
+    bool recording() const { return recActive.load(); }
+
     // audio thread: every enabled stream into the device buffers (cleared by the caller)
     void render (float* const* out, int nOutCh, int n, double outRate, double targetMs)
     {
         {   // a new stream list is taken only when it changed (and the lock is free): no allocation per block
             std::unique_lock<std::mutex> g (lock, std::try_to_lock);
-            if (g.owns_lock() && snapVersion != version) { snapshot = list; snapVersion = version; }
+            if (g.owns_lock() && snapVersion != version)
+            {
+                for (auto& s : list) if (std::find (snapshot.begin(), snapshot.end(), s) == snapshot.end()) s->recNow = nullptr;
+                snapshot = list; snapVersion = version;
+            }
+        }
+        const bool want = recRequest.load();
+        if (want != recLocal)
+        {   // one block start for every stream: the take's files share a timeline
+            for (auto& s : snapshot) s->recNow = want ? s->recPending.load() : nullptr;
+            recLocal = want; recActive.store (want);
         }
         for (auto& s : snapshot) s->pull (out, nOutCh, n, outRate, targetMs);
     }
@@ -379,6 +463,8 @@ private:
             const std::lock_guard<std::mutex> g (lock);
             const auto it = known.find (ssrc);
             if (it == known.end()) return;                                   // not announced (yet)
+            seen[ip] = juce::Time::getMillisecondCounter();
+            if (onlyFrom.isNotEmpty() && ip != onlyFrom) return;
             const auto& info = it->second;
             if ((n - off) % (3 * info.channels) != 0) return;
             const juce::String key = "RTP " + info.name;
@@ -405,6 +491,10 @@ private:
     std::vector<std::shared_ptr<Stream>> list, snapshot;
     int version = 0, snapVersion = -1;
     juce::String filter { "SP16-" };
+    juce::String onlyFrom;                                                        // under `lock`
+    std::map<juce::String, juce::uint32> seen;                                    // under `lock`
+    std::atomic<bool> recRequest { false }, recActive { false };
+    bool recLocal = false;                                                        // audio thread
 
     void run() override
     {
@@ -426,6 +516,8 @@ private:
             {
                 const std::lock_guard<std::mutex> g (lock);
                 if (filter.isNotEmpty() && ! juce::String (p.name).startsWith (filter)) continue;
+                seen[ip] = juce::Time::getMillisecondCounter();
+                if (onlyFrom.isNotEmpty() && ip != onlyFrom) continue;
                 for (auto& x : list) if (x->name == p.name && x->from == ip) s = x;
                 if (s == nullptr || s->channels != p.channels || s->inRate != p.rate)
                 {
