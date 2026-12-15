@@ -17,9 +17,20 @@ jobs:
           ref: 9.0.6
           path: juce
       - name: Configure
+        if: runner.os != 'macOS'
         run: cmake -S . -B build -DJUCE_DIR="${{ github.workspace }}/juce" -DCMAKE_BUILD_TYPE=Release
+      - name: "Configure (macOS: universal, Intel + Apple Silicon, macOS 11+)"
+        if: runner.os == 'macOS'
+        run: cmake -S . -B build -DJUCE_DIR="${{ github.workspace }}/juce" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
       - name: Build
         run: cmake --build build --config Release --parallel
+      - name: "Sign the macOS app (ad hoc, the whole bundle: without it a downloaded copy reads as damaged)"
+        if: runner.os == 'macOS'
+        run: |
+          cd build/Ember16Bridge_artefacts/Release
+          codesign --force --deep -s - "EMBERLINE Bridge.app"
+          codesign --verify --deep --strict "EMBERLINE Bridge.app"
+          lipo -info "EMBERLINE Bridge.app/Contents/MacOS/EMBERLINE Bridge"
       - name: "Package the macOS app (zipped so it keeps its permissions)"
         if: runner.os == 'macOS'
         run: cd build/Ember16Bridge_artefacts/Release && ditto -c -k --keepParent "EMBERLINE Bridge.app" EMBERLINE-Bridge-macOS.zip
