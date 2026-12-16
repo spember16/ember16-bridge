@@ -425,7 +425,7 @@ STDAPI DllRegisterServer()
                  && setKey (HKEY_CLASSES_ROOT, "CLSID\\" EMBERLINE_CLSID_STRING "\\InprocServer32", "ThreadingModel", "Apartment")
                  && setKey (HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\" EMBERLINE_DRIVER_NAME, "CLSID", EMBERLINE_CLSID_STRING)
                  && setKey (HKEY_LOCAL_MACHINE, "SOFTWARE\\ASIO\\" EMBERLINE_DRIVER_NAME, "Description", EMBERLINE_DRIVER_NAME);
-    return ok ? S_OK : SELFREG_E_CLASS;
+    return ok ? S_OK : E_FAIL;   // (SELFREG_E_CLASS would need olectl.h)
 }
 STDAPI DllUnregisterServer()
 {
