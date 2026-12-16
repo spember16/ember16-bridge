@@ -1,8 +1,8 @@
 // EMBERLINE Windows driver: the SP-16's network audio (EMBER16's EMBERLINE / VBAN) as an ASIO input device, for hosts
 // that combine devices (VB-Audio Matrix, Voicemeeter, ...). The driver receives the network audio itself, with the same
 // receiver as the EMBERLINE Bridge (Source/Receiver.h: jitter buffer, resampling to this device's rate, one clock per
-// SP-16), and is paced by its own steady clock thread like hardware: every buffer period it fills the input buffers and
-// calls the host's bufferSwitch.
+// SP-16), and is paced like hardware: by a real output device's clock through WASAPI (it plays silence into it), or a
+// timer if none opens. Every buffer period it fills the input buffers and calls the host's bufferSwitch.
 //
 // In-process rules (this runs inside someone else's audio app): nothing in DllMain but the module handle, no GUI, no
 // locks or allocation on the clock thread's audio path, the thread joined before stop() returns, every COM entry point
@@ -14,6 +14,9 @@
 #include <objbase.h>
 #include <mmsystem.h>
 #include <avrt.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <propsys.h>
 #include "asiosys.h"
 #include "asio.h"
 #include "iasiodrv.h"
@@ -25,6 +28,7 @@
 
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "avrt.lib")
+#pragma comment(lib, "ole32.lib")
 
 static HMODULE g_module = nullptr;
 static std::atomic<long> g_objects { 0 }, g_locks { 0 };
@@ -77,6 +81,50 @@ double readReceiveMs()
     }
     return ms;
 }
+
+// HKCU\Software\EMBER16\EMBERLINE: ClockMode (DWORD, 0 = WASAPI device clock, 1 = timer), ClockDevice (string: part of
+// the name of the output that sets the pace; empty = the default output, or the first real one)
+DWORD readDword (const char* name, DWORD fallback)
+{
+    DWORD v = 0, size = sizeof v, type = 0;
+    HKEY k = nullptr;
+    DWORD r = fallback;
+    if (RegOpenKeyExA (HKEY_CURRENT_USER, "Software\\EMBER16\\EMBERLINE", 0, KEY_READ, &k) == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExA (k, name, nullptr, &type, (LPBYTE) &v, &size) == ERROR_SUCCESS && type == REG_DWORD) r = v;
+        RegCloseKey (k);
+    }
+    return r;
+}
+juce::String readString (const char* name)
+{
+    char buf[256] = ""; DWORD size = sizeof buf - 1, type = 0;
+    HKEY k = nullptr;
+    juce::String r;
+    if (RegOpenKeyExA (HKEY_CURRENT_USER, "Software\\EMBER16\\EMBERLINE", 0, KEY_READ, &k) == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExA (k, name, nullptr, &type, (LPBYTE) buf, &size) == ERROR_SUCCESS && type == REG_SZ) r = juce::String (buf).trim();
+        RegCloseKey (k);
+    }
+    return r;
+}
+
+// virtual / loopback outputs never set the pace: VB-Audio Matrix's own devices would make the driver wait on the host
+// that waits on the driver
+bool isVirtualOutput (const juce::String& n)
+{
+    for (auto* v : { "VB-Audio", "VAIO", "Voicemeeter", "CABLE", "Matrix", "EMBERLINE", "Virtual" })
+        if (n.containsIgnoreCase (v)) return true;
+    return false;
+}
+
+template <typename T> struct Com
+{
+    T* p = nullptr;
+    ~Com() { if (p != nullptr) p->Release(); }
+    T* operator->() const { return p; }
+    T** put() { if (p != nullptr) { p->Release(); p = nullptr; } return &p; }
+};
 } // namespace
 
 class EmberlineDriver final : public IASIO
@@ -242,6 +290,10 @@ private:
     std::atomic<long long> lastPos { 0 }, lastTimeNs { 0 };
     std::atomic<long long> lateCount { 0 }, maxLateUs { 0 };
     char error[124] = "";
+    char clockInfo[300] = "";                 // what paces the driver (clock thread writes, then bumps clockInfoSeq)
+    std::atomic<int> clockInfoSeq { 0 };
+    LARGE_INTEGER qpf {}, qpc0 {};
+    long long tgt0Ns = 0;
     ASIOTime asioTime {};
 
     void setError (const char* e) { lstrcpynA (error, e, 124); }
@@ -262,9 +314,14 @@ private:
         if (log.getSize() > 1000000) log.moveFileTo (log.getSiblingFile ("driver.old.log"));
         log.appendText (juce::Time::getCurrentTime().toString (true, true, true, true) + " | EMBERLINE driver loaded, receive buffer "
                         + juce::String (receiveMs, 1) + " ms\n");
-        int tick = 0;
+        int tick = 0, seenClock = 0;
         while (layoutRun.load())
         {
+            if (clockInfoSeq.load() != seenClock)
+            {
+                seenClock = clockInfoSeq.load();
+                log.appendText (juce::Time::getCurrentTime().toString (true, true, true, true) + " | clock: " + juce::String (clockInfo) + "\n");
+            }
             if (rx != nullptr) layOut (*rx);
             Sleep (200);
             if (++tick % 10 == 0 && rx != nullptr && running.load())
@@ -282,8 +339,10 @@ private:
         }
     }
 
-    // the device clock: a steady pace from the performance counter, one buffer period per step (never drifting: each
-    // deadline is computed from the start, not from the last wake-up)
+    void setClockInfo (const juce::String& t) { lstrcpynA (clockInfo, t.toRawUTF8(), (int) sizeof clockInfo); ++clockInfoSeq; }
+
+    // the clock thread: paced by a real output device through WASAPI (its hardware clock), or, if none can be opened,
+    // by the performance counter and a timer
     void clockLoop()
     {
         // Windows 11 throttles timers of processes it deems in the background (an occluded or minimised host window,
@@ -304,11 +363,161 @@ private:
         HANDLE mm = AvSetMmThreadCharacteristicsA ("Pro Audio", &task);
         if (mm != nullptr) AvSetMmThreadPriority (mm, AVRT_PRIORITY_CRITICAL);
         else SetThreadPriority (GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        QueryPerformanceFrequency (&qpf); QueryPerformanceCounter (&qpc0);
+        tgt0Ns = (long long) timeGetTime() * 1000000LL;                   // ASIO system time: timeGetTime() based, ns
+        const bool com = SUCCEEDED (CoInitializeEx (nullptr, COINIT_MULTITHREADED));
+        bool done = false;
+        if (readDword ("ClockMode", 0) == 0) done = wasapiLoop();
+        else setClockInfo ("timer (ClockMode = 1)");
+        if (! done && running.load()) timerLoop();
+        if (com) CoUninitialize();
+        timeEndPeriod (1);
+        if (mm != nullptr) AvRevertMmThreadCharacteristics (mm);
+    }
+
+    // one buffer period: fill the inputs and hand them to the host
+    void fire (const LARGE_INTEGER& now)
+    {
+        const long index = (long) (switches & 1);
+        fill (index);
+        const long long nowNs = tgt0Ns + (now.QuadPart - qpc0.QuadPart) * 1000000000LL / qpf.QuadPart;
+        lastPos.store (samplePos); lastTimeNs.store (nowNs);
+        if (timeInfo && cb->bufferSwitchTimeInfo != nullptr)
+        {
+            asioTime = {};
+            auto& ti = asioTime.timeInfo;
+            ti.flags = kSystemTimeValid | kSamplePositionValid | kSampleRateValid;
+            ti.sampleRate = rate; ti.speed = 1.0;
+            ti.samplePosition.hi = (unsigned long) ((unsigned long long) samplePos >> 32); ti.samplePosition.lo = (unsigned long) (samplePos & 0xffffffffLL);
+            ti.systemTime.hi = (unsigned long) ((unsigned long long) nowNs >> 32); ti.systemTime.lo = (unsigned long) (nowNs & 0xffffffffLL);
+            cb->bufferSwitchTimeInfo (&asioTime, index, ASIOTrue);
+        }
+        else cb->bufferSwitch (index, ASIOTrue);
+        samplePos += bufSize; ++switches;
+    }
+
+    // [wasapi] the pace of a real output: plays silence into it, event-driven (shared mode, the smallest period the
+    // device allows near our buffer). Every event says how many frames the device consumed; those frames, converted to
+    // our rate, are owed to the host as buffer periods. The ticks come from the device's own crystal through the audio
+    // engine, not from a timer Windows can delay. Returns true when stopped normally, false if WASAPI could not run
+    // (the caller falls back to the timer).
+    bool wasapiLoop()
+    {
+        Com<IMMDeviceEnumerator> en;
+        if (FAILED (CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof (IMMDeviceEnumerator), (void**) en.put())))
+        { setClockInfo ("timer (no Windows audio device list)"); return false; }
+        const juce::String want = readString ("ClockDevice");
+        Com<IMMDevice> dev;
+        juce::String devName;
+        auto nameOf = [] (IMMDevice* d) -> juce::String
+        {
+            Com<IPropertyStore> ps; juce::String n;
+            static const PROPERTYKEY kName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };  // PKEY_Device_FriendlyName
+            if (SUCCEEDED (d->OpenPropertyStore (STGM_READ, ps.put())))
+            {
+                PROPVARIANT v; PropVariantInit (&v);
+                if (SUCCEEDED (ps->GetValue (kName, &v)) && v.vt == VT_LPWSTR) n = juce::String (v.pwszVal);
+                PropVariantClear (&v);
+            }
+            return n;
+        };
+        if (want.isEmpty())
+        {   // the default output, if it is a real one
+            Com<IMMDevice> d;
+            if (SUCCEEDED (en->GetDefaultAudioEndpoint (eRender, eConsole, d.put())))
+            {
+                const auto n = nameOf (d.p);
+                if (! isVirtualOutput (n)) { dev.p = d.p; d.p = nullptr; devName = n; }
+            }
+        }
+        if (dev.p == nullptr)
+        {   // the named one, or the first real one
+            Com<IMMDeviceCollection> all; UINT count = 0;
+            if (SUCCEEDED (en->EnumAudioEndpoints (eRender, DEVICE_STATE_ACTIVE, all.put()))) all->GetCount (&count);
+            for (UINT i = 0; i < count && dev.p == nullptr; ++i)
+            {
+                Com<IMMDevice> d;
+                if (FAILED (all->Item (i, d.put()))) continue;
+                const auto n = nameOf (d.p);
+                if (want.isNotEmpty() ? n.containsIgnoreCase (want) : ! isVirtualOutput (n)) { dev.p = d.p; d.p = nullptr; devName = n; }
+            }
+        }
+        if (dev.p == nullptr) { setClockInfo ("timer (no output device" + (want.isNotEmpty() ? " matching \"" + want + "\")" : juce::String (")"))); return false; }
+
+        Com<IAudioClient> ac; Com<IAudioClient3> ac3;
+        if (FAILED (dev->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, (void**) ac.put())))
+        { setClockInfo ("timer (could not open " + devName + ")"); return false; }
+        ac->QueryInterface (__uuidof (IAudioClient3), (void**) ac3.put());
+        WAVEFORMATEX* fmt = nullptr;
+        if (FAILED (ac->GetMixFormat (&fmt)) || fmt == nullptr) { setClockInfo ("timer (no format for " + devName + ")"); return false; }
+        const double engineRate = (double) fmt->nSamplesPerSec;
+        UINT32 period = 0;
+        HRESULT hr = E_FAIL;
+        if (ac3.p != nullptr)
+        {   // low-latency shared mode: the period nearest our buffer the device allows (a multiple of its fundamental)
+            UINT32 def = 0, fund = 0, mn = 0, mx = 0;
+            if (SUCCEEDED (ac3->GetSharedModeEnginePeriod (fmt, &def, &fund, &mn, &mx)) && fund > 0)
+            {
+                const UINT32 target = (UINT32) std::lround (bufSize * engineRate / rate);
+                period = juce::jlimit (mn, mx, juce::jmax (mn, target / fund * fund));
+                hr = ac3->InitializeSharedAudioStream (AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, fmt, nullptr);
+            }
+        }
+        if (FAILED (hr))
+        {   // plain shared mode: the engine's period (usually 10 ms: several buffers per event)
+            ac.put(); ac3.put();
+            if (FAILED (dev->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, (void**) ac.put()))) { CoTaskMemFree (fmt); setClockInfo ("timer (could not reopen " + devName + ")"); return false; }
+            hr = ac->Initialize (AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, fmt, nullptr);
+            REFERENCE_TIME dp = 0, mp = 0;
+            if (SUCCEEDED (hr) && SUCCEEDED (ac->GetDevicePeriod (&dp, &mp))) period = (UINT32) std::llround (dp * engineRate / 1.0e7);
+        }
+        CoTaskMemFree (fmt);
+        IAudioClient* client = ac.p;                                       // (ac3, when used, is the same object)
+        if (FAILED (hr)) { setClockInfo ("timer (" + devName + " refused a shared stream)"); return false; }
+        HANDLE ev = CreateEventW (nullptr, FALSE, FALSE, nullptr);
+        Com<IAudioRenderClient> rc;
+        UINT32 total = 0;
+        if (ev == nullptr || FAILED (client->SetEventHandle (ev)) || FAILED (client->GetBufferSize (&total))
+            || FAILED (client->GetService (__uuidof (IAudioRenderClient), (void**) rc.put())))
+        { if (ev) CloseHandle (ev); setClockInfo ("timer (" + devName + ": no event stream)"); return false; }
+        auto writeSilence = [&] (UINT32 n) { BYTE* d = nullptr; if (n > 0 && SUCCEEDED (rc->GetBuffer (n, &d))) rc->ReleaseBuffer (n, AUDCLNT_BUFFERFLAGS_SILENT); };
+        writeSilence (total);                                              // pre-filled: the first event is not a burst
+        if (FAILED (client->Start())) { CloseHandle (ev); setClockInfo ("timer (" + devName + " would not start)"); return false; }
+        setClockInfo ("WASAPI \"" + devName + "\", event every " + juce::String (period) + " frames at " + juce::String ((int) engineRate)
+                      + " Hz (" + juce::String (period * 1000.0 / engineRate, 2) + " ms), ASIO buffer " + juce::String (bufSize) + " at " + juce::String ((int) rate));
+        const double ratio = rate / engineRate, expectUs = period * 1.0e6 / engineRate;
+        double owed = 0.0;
+        LARGE_INTEGER last; QueryPerformanceCounter (&last);
+        bool ok = true;
+        while (running.load())
+        {
+            if (WaitForSingleObject (ev, 200) != WAIT_OBJECT_0) { ok = false; break; }   // the device stopped / vanished
+            LARGE_INTEGER now; QueryPerformanceCounter (&now);
+            const long long gapUs = (now.QuadPart - last.QuadPart) * 1000000LL / qpf.QuadPart; last = now;
+            const long long lateUs = gapUs - (long long) expectUs;
+            if (lateUs > maxLateUs.load()) maxLateUs.store (lateUs);
+            UINT32 pad = 0;
+            if (FAILED (client->GetCurrentPadding (&pad))) { ok = false; break; }
+            const UINT32 nfree = total - pad;
+            writeSilence (nfree);
+            owed += nfree * ratio;
+            if (owed > 4.0 * bufSize) { ++lateCount; owed = std::fmod (owed, (double) bufSize); }   // a stall: no burst of buffers
+            while (owed >= bufSize && running.load()) { fire (now); owed -= bufSize; }
+        }
+        client->Stop();
+        CloseHandle (ev);
+        if (! ok && running.load()) { setClockInfo ("timer (" + devName + " stopped delivering)"); return false; }
+        return true;
+    }
+
+    // the timer clock: a steady pace from the performance counter, one buffer period per step (never drifting: each
+    // deadline is computed from the start, not from the last wake-up)
+    void timerLoop()
+    {
         HANDLE timer = CreateWaitableTimerExW (nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         if (timer == nullptr) timer = CreateWaitableTimerW (nullptr, FALSE, nullptr);
-        LARGE_INTEGER f, q0; QueryPerformanceFrequency (&f); QueryPerformanceCounter (&q0);
-        const long long tgt0Ns = (long long) timeGetTime() * 1000000LL;     // ASIO system time: timeGetTime() based, ns
-        const double periodTicks = (double) bufSize / rate * (double) f.QuadPart;
+        LARGE_INTEGER q0; QueryPerformanceCounter (&q0);
+        const double periodTicks = (double) bufSize / rate * (double) qpf.QuadPart;
         long long k = 0;
         while (running.load())
         {
@@ -318,10 +527,9 @@ private:
                 LARGE_INTEGER now; QueryPerformanceCounter (&now);
                 const long long left = due - now.QuadPart;
                 if (left <= 0) break;
-                const long long leftUs = left * 1000000LL / f.QuadPart;
-                // no busy-waiting: MMCSS demotes a "Pro Audio" thread that burns CPU (measured: 12 ms stalls, ~12 a
-                // second, on the desktop only). The high-resolution timer wakes us at the deadline; within 0.2 ms of
-                // it we fire (a hair early is harmless: the pace stays tied to the start, not to the last wake-up)
+                const long long leftUs = left * 1000000LL / qpf.QuadPart;
+                // no busy-waiting: MMCSS demotes a "Pro Audio" thread that burns CPU. The high-resolution timer wakes
+                // us at the deadline; within 0.2 ms of it we fire
                 if (leftUs <= 200) break;
                 if (timer != nullptr)
                 {
@@ -334,7 +542,7 @@ private:
             }
             if (! running.load()) break;
             LARGE_INTEGER now; QueryPerformanceCounter (&now);
-            const long long lateUs = (now.QuadPart - due) * 1000000LL / f.QuadPart;
+            const long long lateUs = (now.QuadPart - due) * 1000000LL / qpf.QuadPart;
             if (lateUs > maxLateUs.load()) maxLateUs.store (lateUs);
             if (lateUs > 1000000LL * 4 * bufSize / (long long) rate)
             {   // far behind (the PC stalled): skip ahead instead of firing a burst of buffers
@@ -342,26 +550,9 @@ private:
                 k = (long long) ((double) (now.QuadPart - q0.QuadPart) / periodTicks);
                 continue;
             }
-            const long index = (long) (switches & 1);
-            fill (index);
-            const long long nowNs = tgt0Ns + (now.QuadPart - q0.QuadPart) * 1000000000LL / f.QuadPart;
-            lastPos.store (samplePos); lastTimeNs.store (nowNs);
-            if (timeInfo && cb->bufferSwitchTimeInfo != nullptr)
-            {
-                asioTime = {};
-                auto& ti = asioTime.timeInfo;
-                ti.flags = kSystemTimeValid | kSamplePositionValid | kSampleRateValid;
-                ti.sampleRate = rate; ti.speed = 1.0;
-                ti.samplePosition.hi = (unsigned long) ((unsigned long long) samplePos >> 32); ti.samplePosition.lo = (unsigned long) (samplePos & 0xffffffffLL);
-                ti.systemTime.hi = (unsigned long) ((unsigned long long) nowNs >> 32); ti.systemTime.lo = (unsigned long) (nowNs & 0xffffffffLL);
-                cb->bufferSwitchTimeInfo (&asioTime, index, ASIOTrue);
-            }
-            else cb->bufferSwitch (index, ASIOTrue);
-            samplePos += bufSize; ++switches; ++k;
+            fire (now); ++k;
         }
         if (timer != nullptr) CloseHandle (timer);
-        timeEndPeriod (1);
-        if (mm != nullptr) AvRevertMmThreadCharacteristics (mm);
     }
 
     // one buffer period of the SP-16 into the input buffers of half `index` (outputs are ignored)
