@@ -542,12 +542,12 @@ private:
         ok = writeString ("ClockDevice", dev) && ok;
         // ask the host to restart the driver with them (ASIO kAsioResetRequest). The note is written first and nothing
         // of this object is used after the request: a host may delete the driver before the call returns
-        ASIOCallbacks* const c = cb;
-        const bool canReset = ok && c != nullptr && c->asioMessage != nullptr && c->asioMessage (kAsioSelectorSupported, kAsioResetRequest, nullptr, nullptr) == 1;
+        ASIOCallbacks* const host = cb;
+        const bool canReset = ok && host != nullptr && host->asioMessage != nullptr && host->asioMessage (kAsioSelectorSupported, kAsioResetRequest, nullptr, nullptr) == 1;
         SetWindowTextW (pNote, ! ok ? L"Could not save the settings."
                                : canReset ? L"Saved. The app is restarting the driver."
                                           : L"Saved. Restart the driver in your app (or reopen the app).");
-        if (canReset) c->asioMessage (kAsioResetRequest, 0, nullptr, nullptr);
+        if (canReset) host->asioMessage (kAsioResetRequest, 0, nullptr, nullptr);
     }
     ASIOTime asioTime {};
 
