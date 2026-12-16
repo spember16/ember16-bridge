@@ -52,3 +52,37 @@ jobs:
         with:
           name: EMBERLINE-Bridge-Windows
           path: build/Ember16Bridge_artefacts/Release/*.exe
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: EMBERLINE-Driver-Windows-x64
+          path: |
+            build/Release/Emberline.dll
+            build/Release/emberline-driver-test.exe
+  driver-x86:
+    # the EMBERLINE driver, 32-bit (VB-Audio Matrix's default VBAudioMatrix.exe is a 32-bit host)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: juce-framework/JUCE
+          ref: 9.0.6
+          path: juce
+      - name: "Steinberg ASIO SDK 2.3.4 (GPLv3 option; checked by SHA-256)"
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -UseBasicParsing -Uri https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.4_2025-10-15.zip -OutFile asiosdk.zip
+          $h = (Get-FileHash asiosdk.zip -Algorithm SHA256).Hash
+          if ($h -ne 'D5EBF0C20DD2C5F43771FD0C1418F4B361BF52434EE670097CFA6B3A335E2ECA') { throw "ASIO SDK hash mismatch: $h" }
+          Expand-Archive asiosdk.zip -DestinationPath asiosdk
+      - name: Configure (Win32)
+        run: cmake -S . -B build -A Win32 -DJUCE_DIR="${{ github.workspace }}/juce" -DCMAKE_BUILD_TYPE=Release -DASIO_SDK_DIR="${{ github.workspace }}/asiosdk/ASIOSDK"
+      - name: Build the driver + test host
+        run: cmake --build build --config Release --parallel --target EmberlineDriver emberline-driver-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EMBERLINE-Driver-Windows-x86
+          path: |
+            build/Release/Emberline.dll
+            build/Release/emberline-driver-test.exe

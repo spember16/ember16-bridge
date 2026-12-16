@@ -30,6 +30,24 @@ if(WIN32 AND ASIO_SDK_DIR AND EXISTS "${ASIO_SDK_DIR}/common/iasiodrv.h")
 else()
     target_compile_definitions(Ember16Bridge PRIVATE JUCE_ASIO=0)
 endif()
+
+# Windows: the EMBERLINE driver (win/driver): the SP-16's network audio as a 40-input ASIO device for hosts that
+# combine devices (VB-Audio Matrix, Voicemeeter). Built 32- and 64-bit (match the host); plus its test host.
+if(WIN32 AND ASIO_SDK_DIR AND EXISTS "${ASIO_SDK_DIR}/common/iasiodrv.h")
+    add_library(EmberlineDriver SHARED win/driver/EmberlineDriver.cpp win/driver/Emberline.def)
+    target_include_directories(EmberlineDriver PRIVATE win/driver "${ASIO_SDK_DIR}/common")
+    target_compile_definitions(EmberlineDriver PRIVATE NOMINMAX JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
+        JUCE_STANDALONE_APPLICATION=0 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_DISPLAY_SPLASH_SCREEN=0
+        JUCE_MODULE_AVAILABLE_juce_core=1 JUCE_MODULE_AVAILABLE_juce_audio_basics=1)
+    target_compile_features(EmberlineDriver PRIVATE cxx_std_17)
+    target_link_libraries(EmberlineDriver PRIVATE juce::juce_core juce::juce_audio_basics juce::juce_recommended_config_flags)
+    set_target_properties(EmberlineDriver PROPERTIES OUTPUT_NAME "Emberline" MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    add_executable(emberline-driver-test win/driver/DriverTest.cpp)
+    target_include_directories(emberline-driver-test PRIVATE win/driver "${ASIO_SDK_DIR}/common")
+    target_compile_definitions(emberline-driver-test PRIVATE NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(emberline-driver-test PRIVATE ole32)
+    set_target_properties(emberline-driver-test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
 target_link_libraries(Ember16Bridge PRIVATE
     EmberlineFonts juce::juce_audio_formats
     juce::juce_audio_utils juce::juce_audio_devices juce::juce_gui_basics
