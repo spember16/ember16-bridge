@@ -290,7 +290,7 @@ private:
     std::atomic<long long> lastPos { 0 }, lastTimeNs { 0 };
     std::atomic<long long> lateCount { 0 }, maxLateUs { 0 };
     char error[124] = "";
-    char clockInfo[300] = "";                 // what paces the driver (clock thread writes, then bumps clockInfoSeq)
+    char clockInfo[1024] = "";                 // what paces the driver (clock thread writes, then bumps clockInfoSeq)
     std::atomic<int> clockInfoSeq { 0 };
     LARGE_INTEGER qpf {}, qpc0 {};
     long long tgt0Ns = 0;
@@ -421,25 +421,40 @@ private:
             }
             return n;
         };
-        if (want.isEmpty())
-        {   // the default output, if it is a real one
+        // candidates: the named output, or every real one; the one with the shortest shared-mode period wins (ties: the
+        // default output), since a 10 ms device owes the host several buffers per tick
+        juce::String defaultName, survey;
+        {
             Com<IMMDevice> d;
-            if (SUCCEEDED (en->GetDefaultAudioEndpoint (eRender, eConsole, d.put())))
-            {
-                const auto n = nameOf (d.p);
-                if (! isVirtualOutput (n)) { dev.p = d.p; d.p = nullptr; devName = n; }
-            }
+            if (SUCCEEDED (en->GetDefaultAudioEndpoint (eRender, eConsole, d.put()))) defaultName = nameOf (d.p);
         }
-        if (dev.p == nullptr)
-        {   // the named one, or the first real one
+        {
             Com<IMMDeviceCollection> all; UINT count = 0;
             if (SUCCEEDED (en->EnumAudioEndpoints (eRender, DEVICE_STATE_ACTIVE, all.put()))) all->GetCount (&count);
-            for (UINT i = 0; i < count && dev.p == nullptr; ++i)
+            double bestMs = 1.0e9;
+            for (UINT i = 0; i < count; ++i)
             {
                 Com<IMMDevice> d;
                 if (FAILED (all->Item (i, d.put()))) continue;
                 const auto n = nameOf (d.p);
-                if (want.isNotEmpty() ? n.containsIgnoreCase (want) : ! isVirtualOutput (n)) { dev.p = d.p; d.p = nullptr; devName = n; }
+                if (want.isNotEmpty() ? ! n.containsIgnoreCase (want) : isVirtualOutput (n)) continue;
+                double ms = 10.0;                                             // without IAudioClient3: the classic 10 ms
+                {
+                    Com<IAudioClient3> c3;
+                    if (SUCCEEDED (d->Activate (__uuidof (IAudioClient3), CLSCTX_ALL, nullptr, (void**) c3.put())))
+                    {
+                        WAVEFORMATEX* f = nullptr;
+                        UINT32 def = 0, fund = 0, mn = 0, mx = 0;
+                        if (SUCCEEDED (c3->GetMixFormat (&f)) && f != nullptr)
+                        {
+                            if (SUCCEEDED (c3->GetSharedModeEnginePeriod (f, &def, &fund, &mn, &mx)) && mn > 0) ms = mn * 1000.0 / f->nSamplesPerSec;
+                            CoTaskMemFree (f);
+                        }
+                    }
+                }
+                survey << (survey.isEmpty() ? "" : "; ") << n << " " << juce::String (ms, 2) << " ms";
+                if (ms < bestMs - 0.01 || (std::abs (ms - bestMs) <= 0.01 && n == defaultName))
+                { bestMs = ms; dev.put(); dev.p = d.p; d.p = nullptr; devName = n; }
             }
         }
         if (dev.p == nullptr) { setClockInfo ("timer (no output device" + (want.isNotEmpty() ? " matching \"" + want + "\")" : juce::String (")"))); return false; }
@@ -483,7 +498,7 @@ private:
         auto writeSilence = [&] (UINT32 n) { BYTE* d = nullptr; if (n > 0 && SUCCEEDED (rc->GetBuffer (n, &d))) rc->ReleaseBuffer (n, AUDCLNT_BUFFERFLAGS_SILENT); };
         writeSilence (total);                                              // pre-filled: the first event is not a burst
         if (FAILED (client->Start())) { CloseHandle (ev); setClockInfo ("timer (" + devName + " would not start)"); return false; }
-        setClockInfo ("WASAPI \"" + devName + "\", event every " + juce::String (period) + " frames at " + juce::String ((int) engineRate)
+        setClockInfo ("outputs: " + survey + " | chosen WASAPI \"" + devName + "\", event every " + juce::String (period) + " frames at " + juce::String ((int) engineRate)
                       + " Hz (" + juce::String (period * 1000.0 / engineRate, 2) + " ms), ASIO buffer " + juce::String (bufSize) + " at " + juce::String ((int) rate));
         const double ratio = rate / engineRate, expectUs = period * 1.0e6 / engineRate;
         double owed = 0.0;
@@ -501,7 +516,9 @@ private:
             const UINT32 nfree = total - pad;
             writeSilence (nfree);
             owed += nfree * ratio;
-            if (owed > 4.0 * bufSize) { ++lateCount; owed = std::fmod (owed, (double) bufSize); }   // a stall: no burst of buffers
+            // everything the device played is owed (late ticks catch up, so the long-run pace is the device's); only a
+            // real stall (over 100 ms) is skipped instead of handed over in one burst
+            if (owed > 0.1 * rate + bufSize) { ++lateCount; owed = std::fmod (owed, (double) bufSize); }
             while (owed >= bufSize && running.load()) { fire (now); owed -= bufSize; }
         }
         client->Stop();
