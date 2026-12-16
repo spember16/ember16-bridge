@@ -529,6 +529,9 @@ public:
         std::unique_ptr<juce::XmlElement> saved (f.getXmlValue ("audioDevice"));   // the saved device, all its outputs on
         const auto err = devices.initialise (0, 2, saved.get(), true);
         if (err.isNotEmpty()) deviceError = err;
+       #if JUCE_MAC
+        if (saved == nullptr) useEmberlineDevice();                               // first run: the EMBERLINE device if installed
+       #endif
         enableAllOutputs();
         devices.addAudioCallback (this);
         devices.addChangeListener (this);
@@ -769,6 +772,19 @@ private:
     }
 
     // -- devices
+    // Mac: the EMBERLINE device (mac/driver, 40 ch loopback for DAWs) as the output, when it is installed
+    void useEmberlineDevice()
+    {
+        if (auto* t = devices.getCurrentDeviceTypeObject())
+            for (auto& n : t->getDeviceNames (false))
+                if (n == "EMBERLINE")
+                {
+                    auto s = devices.getAudioDeviceSetup();
+                    s.outputDeviceName = n; s.inputDeviceName = {};
+                    devices.setAudioDeviceSetup (s, true);
+                    return;
+                }
+    }
     void enableAllOutputs()
     {
         auto* d = devices.getCurrentAudioDevice();
@@ -993,6 +1009,28 @@ private:
         if (recBtn.recording) recBtn.repaint();
         if (ticks % 12 == 1) health();
     }
+    // [latency] every ~2 s: what each part of the chain adds right now (the measured receive buffer, not the slider),
+    // so the SP-16 -> app delay can be read without an audio interface. Written to <app data>/EMBERLINE Bridge/latency.log
+    void writeLatencyLog()
+    {
+        auto* d = devices.getCurrentAudioDevice();
+        if (d == nullptr) return;
+        const double sr = juce::jmax (1.0, d->getCurrentSampleRate());
+        const int buf = d->getCurrentBufferSizeSamples(), outLat = d->getOutputLatencyInSamples();
+        juce::String line = juce::Time::getCurrentTime().formatted ("%H:%M:%S") + "  device \"" + d->getName() + "\" "
+            + juce::String ((int) sr) + " Hz, buffer " + juce::String (buf) + " (" + juce::String (buf * 1000.0 / sr, 2)
+            + " ms), reported out latency " + juce::String (outLat * 1000.0 / sr, 2) + " ms, receive target "
+            + juce::String (latency.getValue(), 1) + " ms";
+        for (auto& s : shown)
+            if (s->alive())
+                line << "\n    " << s->name << " (" << s->from << ", " << s->inRate << " Hz): buffer now "
+                     << juce::String (s->fillMs.load(), 2) << " ms, drift " << juce::String (s->ratioPpm.load(), 0)
+                     << " ppm, gaps " << s->underruns.load() << ", lost " << s->lost.load();
+        auto f = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("EMBERLINE Bridge").getChildFile ("latency.log");
+        f.getParentDirectory().createDirectory();
+        if (f.getSize() > 2000000) f.deleteFile();
+        f.appendText (line + "\n", false, false, "\n");
+    }
     void health()
     {
         const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
@@ -1005,6 +1043,7 @@ private:
             if (s->enabled.load()) ++streamsOn;
         }
         if (anyAlive || shown.empty()) lastAliveAt = now;
+        if (ticks % 48 == 1) writeLatencyLog();
         gapHistory.push_back ({ now, gapsTotal });
         while (! gapHistory.empty() && now - gapHistory.front().first > 10.0) gapHistory.erase (gapHistory.begin());
         gapsRecent = gapHistory.empty() ? 0 : gapsTotal - gapHistory.front().second;

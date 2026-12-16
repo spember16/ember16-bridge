@@ -34,6 +34,15 @@ Build (JUCE 9, CMake): `cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Rele
 (`-DJUCE_DIR=<path>` if JUCE is not at ~/code/juce-9). Tests: `tests/bridge_test.sh`. A fake SP-16 for trying it
 (`tests/vban_send.h` is a copy of EMBER16's sender): `tests/fake_sp16.sh`, then `build/test/fake/fake_sp16 [seconds] [tracks 0/1] [host]`.
 
+## EMBERLINE device for DAWs (Mac)
+
+`mac/driver` builds **EMBERLINE**, a 40-channel, 48 kHz CoreAudio device: the Bridge plays into it and your DAW records
+from it (inputs 1-2 master, track n on 2n+1 - 2n+2, 35-40 FX return / phones / input), no BlackHole needed.
+`mac/driver/build.sh` builds and tests it, `sudo mac/driver/install.sh` installs it (the Mac's sound restarts for a
+moment), `sudo mac/driver/uninstall.sh` removes it. On first start the Bridge picks EMBERLINE as its output when it is
+installed; otherwise choose it under Audio device. Set the DAW to 48 kHz. Adapted from the DriftNet SP-16 device by
+hdslave (MIT OR Apache-2.0); both can be installed side by side.
+
 ## DriftOS (SPante)
 
 The Bridge also receives a TORAIZ SP-16 running [DriftOS](https://github.com/hdslave/DriftOS) by hdslave, over his

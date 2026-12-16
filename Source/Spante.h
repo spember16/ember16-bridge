@@ -6,6 +6,8 @@
 //   Mac   -> unit               SPANTE1 BUSES <key>          ask for the mixes flow too (optional, before PLAY)
 //   Mac   -> unit               SPANTE1 STEREO <key>         ask for the 40-ch stereo layout (optional; an older unit
 //                                                            ignores it and sends 16 mono tracks: the payload type says)
+//   Mac   -> unit               SPANTE1 NATIVE <key>         accept that layout at the engine's own 44.1 kHz (PT 98, no
+//                                                            conversion on the unit; DriftNet 0.5.0). Sent with STEREO.
 //   Mac   -> unit               SPANTE1 PLAY <key>           start, then renew (we renew every 0.7 s; 4 s without = stop)
 //   Mac   -> unit               SPANTE1 STOP <key>           release
 // The unit only answers datagrams sent FROM port 52167, so this socket is bound to it (DriftNet on the same computer
@@ -139,6 +141,7 @@ private:
         {
             if (mixes) send (target, "SPANTE1 BUSES " + key);
             send (target, "SPANTE1 STEREO " + key);
+            send (target, "SPANTE1 NATIVE " + key);
             send (target, "SPANTE1 PLAY " + key);
         }
         else send (target, "SPANTE1 SELECT " + target.id);

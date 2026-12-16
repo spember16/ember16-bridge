@@ -347,6 +347,16 @@ int main()
         juce::StringArray now; for (auto& s : rx.streams()) if (bridge::isSpanteName (s->name)) now.add (s->name);
         now.sort (false);
         check (now.joinIntoString (",") == "DRIFTOS-T01-08,DRIFTOS-T09-16", ("spante stereo -> mono: the old layout's streams go, the mono ones come (" + now.joinIntoString (",") + ")").toRawUTF8());
+        for (int k = 100; k < 140; ++k)                                      // DriftNet 0.5.0's native layout: PT 98, 44.1 kHz
+        {
+            const uint32_t ts = 48u * (uint32_t) k, s3 = 0x5eed1234u;
+            for (int f : { 2, 3, 4, 0, 1 }) { auto a = spantePacket (8, (uint16_t) k, ts, s3 ^ tag[f], 99999999u, 0.25f, 98); tx.write ("127.0.0.1", ports[f], a.data(), (int) a.size()); }
+            juce::Thread::sleep (1);
+        }
+        juce::Thread::sleep (100);
+        int native = 0; bool rate441 = true;
+        for (auto& s : rx.streams()) if (bridge::isSpanteName (s->name)) { ++native; rate441 = rate441 && s->inRate == 44100 && s->channels == 8 && ! s->mono; }
+        check (native == 5 && rate441, "spante native (PT 98): the five stereo flows at 44.1 kHz");
         rx.setSpanteSource ("");
     }
     {   // [spante] handshake against a fake DriftOS unit (its rules: DriftOS DriftNetDiscovery.h Subscription)
@@ -374,13 +384,13 @@ int main()
         juce::StringArray got;
         const double t0 = juce::Time::getMillisecondCounterHiRes();
         while (juce::Time::getMillisecondCounterHiRes() - t0 < 1700) { const auto m = hear (100, fp); if (m.isNotEmpty()) got.add (m); }
-        int plays = 0, buses = 0, stereo = 0;
-        for (auto& m : got) { if (m == "SPANTE1 PLAY " + key) ++plays; if (m == "SPANTE1 BUSES " + key) ++buses; if (m == "SPANTE1 STEREO " + key) ++stereo; }
+        int plays = 0, buses = 0, stereo = 0, native = 0;
+        for (auto& m : got) { if (m == "SPANTE1 PLAY " + key) ++plays; if (m == "SPANTE1 BUSES " + key) ++buses; if (m == "SPANTE1 STEREO " + key) ++stereo; if (m == "SPANTE1 NATIVE " + key) ++native; }
         ctl.choose ("");
         juce::String stop; for (int i = 0; i < 5 && stop != "SPANTE1 STOP " + key; ++i) stop = hear (200, fp);
         check (listed && quiet, "spante handshake: the unit is listed, and nothing is sent to it until it is picked");
         check (sel == "SPANTE1 SELECT " + id && fromCtl, "spante handshake: the pick sends SELECT from port 52167");
-        check (plays >= 2 && buses >= 2 && stereo >= 2, (juce::String ("spante handshake: OFFER -> BUSES + STEREO + PLAY, renewed (") + juce::String (plays) + " PLAY in 1.7 s)").toRawUTF8());
+        check (plays >= 2 && buses >= 2 && stereo >= 2 && native >= 2, (juce::String ("spante handshake: OFFER -> BUSES + STEREO + NATIVE + PLAY, renewed (") + juce::String (plays) + " PLAY in 1.7 s)").toRawUTF8());
         check (stop == "SPANTE1 STOP " + key, "spante handshake: unpicking sends STOP with the key");
         ctl.choose ("127.0.0.1");
         say ("SPANTE1 SP16 " + id);

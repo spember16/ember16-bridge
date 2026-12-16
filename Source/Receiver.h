@@ -367,7 +367,7 @@ private:
 // with the dry input (40 ch; the Bridge asks for it with STEREO, an older unit just sends PT 96).
 // ssrcXor: the flow's SSRC = the 5004 flow's SSRC ^ this. name nullptr = the port is not used in that layout.
 struct SpanteFlow { int port; const char* name; int channels; bool mono; uint32_t ssrcXor; };
-constexpr int kSpantePorts = 5, kSpantePtMono = 96, kSpantePtStereo = 97;
+constexpr int kSpantePorts = 5, kSpantePtMono = 96, kSpantePtStereo = 97, kSpantePtNative = 98;   // 98 = stereo at 44.1 kHz (DriftNet 0.5.0)
 constexpr SpanteFlow kSpanteMono[kSpantePorts] = {
     { 5004, "DRIFTOS-T01-08", 8, true, 0 },             // tracks 1-8 (leads: its first packet starts a session)
     { 5006, "DRIFTOS-T09-16", 8, true, 0x80000000u },   // tracks 9-16
@@ -382,7 +382,8 @@ constexpr SpanteFlow kSpanteStereo[kSpantePorts] = {
     { 5010, "DRIFTOS-T09-12", 8, false, 0x20000000u },  // tracks 9-12
     { 5012, "DRIFTOS-T13-16", 8, false, 0xa0000000u },  // tracks 13-16
 };
-inline const SpanteFlow* spanteLayout (int pt) { return pt == kSpantePtStereo ? kSpanteStereo : kSpanteMono; }
+inline const SpanteFlow* spanteLayout (int pt) { return pt == kSpantePtStereo || pt == kSpantePtNative ? kSpanteStereo : kSpanteMono; }
+inline int spanteRate (int pt) { return pt == kSpantePtNative ? 44100 : 48000; }   // the RTP clock: 48 kHz, or the engine's own 44.1
 constexpr int kSpanteRate = 48000, kSpanteFrames = 48;
 inline bool isSpanteName (const juce::String& n) { return n.startsWith ("DRIFTOS-"); }
 
@@ -526,7 +527,7 @@ private:
     void onRtp (const uint8_t* p, int n, const juce::String& ip)
     {
         const int pt = n >= 2 ? p[1] & 0x7f : 0;                                 // 96; 97 = SPante's stereo layout only
-        if (n < 12 || (p[0] >> 6) != 2 || (pt != 96 && pt != kSpantePtStereo)) return;
+        if (n < 12 || (p[0] >> 6) != 2 || (pt != 96 && pt != kSpantePtStereo && pt != kSpantePtNative)) return;
         const int cc = p[0] & 0x0f, ext = (p[0] >> 4) & 1;
         int off = 12 + cc * 4;
         if (ext && off + 4 <= n) off += 4 + 4 * (p[off + 2] << 8 | p[off + 3]);
@@ -583,7 +584,7 @@ private:
     void onSpanteLocked (int flow, const uint8_t* p, int n, const juce::String& ip)
     {
         const int pt = p[1] & 0x7f;
-        if (ip != spanteIp || n < 12 || (p[0] >> 6) != 2 || (pt != kSpantePtMono && pt != kSpantePtStereo)) return;
+        if (ip != spanteIp || n < 12 || (p[0] >> 6) != 2 || (pt != kSpantePtMono && pt != kSpantePtStereo && pt != kSpantePtNative)) return;
         const int cc = p[0] & 0x0f, ext = (p[0] >> 4) & 1;
         int off = 12 + cc * 4;
         if (ext && off + 4 <= n) off += 4 + 4 * (p[off + 2] << 8 | p[off + 3]);
@@ -621,7 +622,7 @@ private:
         }
         if (s == nullptr || s->channels != ch)
         {
-            auto ns = std::make_shared<Stream> (def.name, ip, ch, kSpanteRate, def.mono && ch > 0);
+            auto ns = std::make_shared<Stream> (def.name, ip, ch, spanteRate (spantePt), def.mono && ch > 0);
             ns->timeline = spanteTimeline;
             if (flow != 0 && lead != nullptr) { ns->leader = lead.get(); ns->leaderHold = lead; }   // one clock: flow 1's
             int first = 0;
