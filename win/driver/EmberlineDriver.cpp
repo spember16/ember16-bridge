@@ -8,6 +8,7 @@
 // locks or allocation on the clock thread's audio path, the thread joined before stop() returns, every COM entry point
 // guarded. Built with the Steinberg ASIO SDK under its GPLv3 option; ASIO is a trademark of Steinberg Media
 // Technologies GmbH. AGPL-3.0, as the Bridge.
+#define EMBERLINE_FAST_RESAMPLER 1
 #include "JuceHeader.h"
 #include "../../Source/Receiver.h"
 #include "EmberlineDriver.h"
@@ -289,6 +290,7 @@ private:
     long long samplePos = 0, switches = 0;
     std::atomic<long long> lastPos { 0 }, lastTimeNs { 0 };
     std::atomic<long long> lateCount { 0 }, maxLateUs { 0 };
+    std::atomic<long long> fillUsSum { 0 }, fillUsMax { 0 };
     std::atomic<long long> hostUsSum { 0 }, hostUsMax { 0 }, hostCalls { 0 }, dryTicks { 0 };   // [diag] time in the host's bufferSwitch; clock output ran empty
     char error[124] = "";
     char clockInfo[1024] = "";                 // what paces the driver (clock thread writes, then bumps clockInfoSeq)
@@ -331,6 +333,8 @@ private:
                 juce::String line;
                 line << juce::Time::getCurrentTime().toString (true, true, true, true) << " | rate " << rate << " block " << bufSize
                      << " switches " << switches << " late " << lateCount.load() << " max late " << maxLateUs.load() / 1000.0 << " ms"
+                     << " | fill avg " << juce::String (hostCalls.load() > 0 ? fillUsSum.load() / 1000.0 / hostCalls.load() : 0.0, 3) << " ms max "
+                     << juce::String (fillUsMax.exchange (0) / 1000.0, 2) << " ms (budget " << juce::String (bufSize * 1000.0 / rate, 2) << ")"
                      << " | host avg " << juce::String (hostCalls.load() > 0 ? hostUsSum.load() / 1000.0 / hostCalls.load() : 0.0, 3) << " ms max "
                      << juce::String (hostUsMax.exchange (0) / 1000.0, 2) << " ms, dry ticks " << dryTicks.load()
                      << " | measured " << juce::String (rx->devRateNow.load(), 1) << " burst " << juce::String (rx->devBurstMs.load(), 1) << " ms";
@@ -363,12 +367,11 @@ private:
             SetProcessInformation (GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof p);
         }
         timeBeginPeriod (1);
-        // no MMCSS by default: inside VB-Audio Matrix its "Pro Audio" budget is used up by the host's own threads and
-        // MMCSS then demotes every such thread, ours included (measured: wake-ups up to 21 ms late, ~10 a second).
-        // A plain time-critical thread is never demoted. ClockMmcss = 1 brings MMCSS back.
+        // MMCSS "Pro Audio" (ClockMmcss = 0: a plain time-critical thread instead). The late wake-ups once blamed on it
+        // were the thread running out of CPU in the resampler
         DWORD task = 0;
         HANDLE mm = nullptr;
-        if (readDword ("ClockMmcss", 0) != 0)
+        if (readDword ("ClockMmcss", 1) != 0)
         {
             mm = AvSetMmThreadCharacteristicsA ("Pro Audio", &task);
             if (mm != nullptr) AvSetMmThreadPriority (mm, AVRT_PRIORITY_CRITICAL);
@@ -391,7 +394,12 @@ private:
     void fire (const LARGE_INTEGER& now)
     {
         const long index = (long) (switches & 1);
+        LARGE_INTEGER f0; QueryPerformanceCounter (&f0);
         fill (index);
+        LARGE_INTEGER f1; QueryPerformanceCounter (&f1);
+        const long long fillUs = (f1.QuadPart - f0.QuadPart) * 1000000LL / qpf.QuadPart;
+        fillUsSum += fillUs;
+        if (fillUs > fillUsMax.load()) fillUsMax.store (fillUs);
         const long long nowNs = tgt0Ns + (now.QuadPart - qpc0.QuadPart) * 1000000000LL / qpf.QuadPart;
         lastPos.store (samplePos); lastTimeNs.store (nowNs);
         LARGE_INTEGER h0; QueryPerformanceCounter (&h0);

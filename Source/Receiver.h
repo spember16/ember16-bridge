@@ -300,7 +300,13 @@ private:
     static constexpr int kCap = 65536, kMaxOut = 4096, kScratch = 16384;
     std::vector<float> ring;
     std::unique_ptr<juce::AbstractFifo> fifo;
+#if EMBERLINE_FAST_RESAMPLER
+    // the Windows driver: 4-point Lagrange. The 200-point windowed sinc cost ~3 ms per 128-frame block for 40 channels
+    // in a 32-bit host, more than the block lasts (measured on WORK-STUDIO: the clock thread at 101 % of a core)
+    std::vector<juce::LagrangeInterpolator> interp;
+#else
     std::vector<juce::WindowedSincInterpolator> interp;
+#endif
     std::vector<std::vector<float>> scratchIn, scratchOut;
     std::vector<float> zeros;
     double recFrac = 0.0;
