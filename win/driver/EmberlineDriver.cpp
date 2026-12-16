@@ -289,6 +289,7 @@ private:
     long long samplePos = 0, switches = 0;
     std::atomic<long long> lastPos { 0 }, lastTimeNs { 0 };
     std::atomic<long long> lateCount { 0 }, maxLateUs { 0 };
+    std::atomic<long long> hostUsSum { 0 }, hostUsMax { 0 }, hostCalls { 0 }, dryTicks { 0 };   // [diag] time in the host's bufferSwitch; clock output ran empty
     char error[124] = "";
     char clockInfo[1024] = "";                 // what paces the driver (clock thread writes, then bumps clockInfoSeq)
     std::atomic<int> clockInfoSeq { 0 };
@@ -329,6 +330,8 @@ private:
                 juce::String line;
                 line << juce::Time::getCurrentTime().toString (true, true, true, true) << " | rate " << rate << " block " << bufSize
                      << " switches " << switches << " late " << lateCount.load() << " max late " << maxLateUs.load() / 1000.0 << " ms"
+                     << " | host avg " << juce::String (hostCalls.load() > 0 ? hostUsSum.load() / 1000.0 / hostCalls.load() : 0.0, 3) << " ms max "
+                     << juce::String (hostUsMax.exchange (0) / 1000.0, 2) << " ms, dry ticks " << dryTicks.load()
                      << " | measured " << juce::String (rx->devRateNow.load(), 1) << " burst " << juce::String (rx->devBurstMs.load(), 1) << " ms";
                 for (auto& s : rx->streams())
                     if (s->alive())
@@ -382,6 +385,7 @@ private:
         fill (index);
         const long long nowNs = tgt0Ns + (now.QuadPart - qpc0.QuadPart) * 1000000000LL / qpf.QuadPart;
         lastPos.store (samplePos); lastTimeNs.store (nowNs);
+        LARGE_INTEGER h0; QueryPerformanceCounter (&h0);
         if (timeInfo && cb->bufferSwitchTimeInfo != nullptr)
         {
             asioTime = {};
@@ -393,6 +397,10 @@ private:
             cb->bufferSwitchTimeInfo (&asioTime, index, ASIOTrue);
         }
         else cb->bufferSwitch (index, ASIOTrue);
+        LARGE_INTEGER h1; QueryPerformanceCounter (&h1);
+        const long long hostUs = (h1.QuadPart - h0.QuadPart) * 1000000LL / qpf.QuadPart;
+        hostUsSum += hostUs; ++hostCalls;
+        if (hostUs > hostUsMax.load()) hostUsMax.store (hostUs);
         samplePos += bufSize; ++switches;
     }
 
@@ -513,6 +521,7 @@ private:
             if (lateUs > maxLateUs.load()) maxLateUs.store (lateUs);
             UINT32 pad = 0;
             if (FAILED (client->GetCurrentPadding (&pad))) { ok = false; break; }
+            if (pad == 0) ++dryTicks;                                    // the device had nothing left: frames went uncounted
             const UINT32 nfree = total - pad;
             writeSilence (nfree);
             owed += nfree * ratio;
