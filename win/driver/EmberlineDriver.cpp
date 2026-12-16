@@ -295,6 +295,7 @@ private:
     std::atomic<int> clockInfoSeq { 0 };
     LARGE_INTEGER qpf {}, qpc0 {};
     long long tgt0Ns = 0;
+    bool usingMmcss = false;
     ASIOTime asioTime {};
 
     void setError (const char* e) { lstrcpynA (error, e, 124); }
@@ -362,10 +363,18 @@ private:
             SetProcessInformation (GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof p);
         }
         timeBeginPeriod (1);
+        // no MMCSS by default: inside VB-Audio Matrix its "Pro Audio" budget is used up by the host's own threads and
+        // MMCSS then demotes every such thread, ours included (measured: wake-ups up to 21 ms late, ~10 a second).
+        // A plain time-critical thread is never demoted. ClockMmcss = 1 brings MMCSS back.
         DWORD task = 0;
-        HANDLE mm = AvSetMmThreadCharacteristicsA ("Pro Audio", &task);
-        if (mm != nullptr) AvSetMmThreadPriority (mm, AVRT_PRIORITY_CRITICAL);
-        else SetThreadPriority (GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        HANDLE mm = nullptr;
+        if (readDword ("ClockMmcss", 0) != 0)
+        {
+            mm = AvSetMmThreadCharacteristicsA ("Pro Audio", &task);
+            if (mm != nullptr) AvSetMmThreadPriority (mm, AVRT_PRIORITY_CRITICAL);
+        }
+        usingMmcss = mm != nullptr;
+        if (mm == nullptr) SetThreadPriority (GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         QueryPerformanceFrequency (&qpf); QueryPerformanceCounter (&qpc0);
         tgt0Ns = (long long) timeGetTime() * 1000000LL;                   // ASIO system time: timeGetTime() based, ns
         const bool com = SUCCEEDED (CoInitializeEx (nullptr, COINIT_MULTITHREADED));
@@ -476,8 +485,9 @@ private:
         const double engineRate = (double) fmt->nSamplesPerSec;
         UINT32 period = 0;
         HRESULT hr = E_FAIL;
-        if (ac3.p != nullptr)
-        {   // low-latency shared mode: the period nearest our buffer the device allows (a multiple of its fundamental)
+        if (false && ac3.p != nullptr)
+        {   // low-latency shared mode (off: every device measured had a 10 ms minimum anyway, and its buffer is only
+            // about two periods, so a late wake-up loses ticks): the period nearest our buffer the device allows (a multiple of its fundamental)
             UINT32 def = 0, fund = 0, mn = 0, mx = 0;
             if (SUCCEEDED (ac3->GetSharedModeEnginePeriod (fmt, &def, &fund, &mn, &mx)) && fund > 0)
             {
@@ -490,7 +500,8 @@ private:
         {   // plain shared mode: the engine's period (usually 10 ms: several buffers per event)
             ac.put(); ac3.put();
             if (FAILED (dev->Activate (__uuidof (IAudioClient), CLSCTX_ALL, nullptr, (void**) ac.put()))) { CoTaskMemFree (fmt); setClockInfo ("timer (could not reopen " + devName + ")"); return false; }
-            hr = ac->Initialize (AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, fmt, nullptr);
+            // a 100 ms buffer: kept full of silence, so a wake-up up to ~90 ms late still counts every frame played
+            hr = ac->Initialize (AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 1000000, 0, fmt, nullptr);
             REFERENCE_TIME dp = 0, mp = 0;
             if (SUCCEEDED (hr) && SUCCEEDED (ac->GetDevicePeriod (&dp, &mp))) period = (UINT32) std::llround (dp * engineRate / 1.0e7);
         }
@@ -506,7 +517,7 @@ private:
         auto writeSilence = [&] (UINT32 n) { BYTE* d = nullptr; if (n > 0 && SUCCEEDED (rc->GetBuffer (n, &d))) rc->ReleaseBuffer (n, AUDCLNT_BUFFERFLAGS_SILENT); };
         writeSilence (total);                                              // pre-filled: the first event is not a burst
         if (FAILED (client->Start())) { CloseHandle (ev); setClockInfo ("timer (" + devName + " would not start)"); return false; }
-        setClockInfo ("outputs: " + survey + " | chosen WASAPI \"" + devName + "\", event every " + juce::String (period) + " frames at " + juce::String ((int) engineRate)
+        setClockInfo ("outputs: " + survey + " | chosen WASAPI \"" + devName + "\", buffer " + juce::String ((int) total) + " frames, " + (usingMmcss ? "MMCSS" : "time-critical") + ", event every " + juce::String (period) + " frames at " + juce::String ((int) engineRate)
                       + " Hz (" + juce::String (period * 1000.0 / engineRate, 2) + " ms), ASIO buffer " + juce::String (bufSize) + " at " + juce::String ((int) rate));
         const double ratio = rate / engineRate, expectUs = period * 1.0e6 / engineRate;
         double owed = 0.0;
