@@ -57,7 +57,7 @@ static long asioMessage (long sel, long value, void*, double*)
 
 int wmain (int argc, wchar_t** argv)
 {
-    if (argc < 2) { std::printf ("usage: emberline-driver-test <Emberline.dll> [seconds] [buffer]\n"); return 2; }
+    if (argc < 2) { std::printf ("usage: emberline-driver-test <Emberline.dll> [seconds] [buffer] [panel]\n"); return 2; }
     const int secs = argc > 2 ? _wtoi (argv[2]) : 10;
     if (argc > 3) g_size = _wtoi (argv[3]);
     QueryPerformanceFrequency (&g_f);
@@ -94,6 +94,7 @@ int wmain (int argc, wchar_t** argv)
     std::printf ("reported latency: input %ld frames (%.1f ms), output %ld\n", li, li / 48.0, lo);
     LARGE_INTEGER t0, t1; QueryPerformanceCounter (&t0);
     check (a->start() == ASE_OK, "start");
+    if (argc > 4 && lstrcmpiW (argv[4], L"panel") == 0) { std::printf ("settings window open for %d s\n", secs); a->controlPanel(); }
     Sleep ((DWORD) secs * 1000);
     check (a->stop() == ASE_OK, "stop");
     QueryPerformanceCounter (&t1);

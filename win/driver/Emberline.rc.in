@@ -1,0 +1,6 @@
+// the settings window's typeface: Barlow (SIL Open Font License 1.1, Resources/fonts/OFL.txt), as the EMBERLINE Bridge
+201 RCDATA "@CMAKE_SOURCE_DIR@/Resources/fonts/Barlow-Regular.ttf"
+202 RCDATA "@CMAKE_SOURCE_DIR@/Resources/fonts/Barlow-Medium.ttf"
+203 RCDATA "@CMAKE_SOURCE_DIR@/Resources/fonts/Barlow-SemiBold.ttf"
+204 RCDATA "@CMAKE_SOURCE_DIR@/Resources/fonts/BarlowCondensed-SemiBold.ttf"
+205 RCDATA "@CMAKE_SOURCE_DIR@/Resources/fonts/BarlowCondensed-Bold.ttf"

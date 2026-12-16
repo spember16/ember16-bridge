@@ -34,7 +34,8 @@ endif()
 # Windows: the EMBERLINE driver (win/driver): the SP-16's network audio as a 40-input ASIO device for hosts that
 # combine devices (VB-Audio Matrix, Voicemeeter). Built 32- and 64-bit (match the host); plus its test host.
 if(WIN32 AND ASIO_SDK_DIR AND EXISTS "${ASIO_SDK_DIR}/common/iasiodrv.h")
-    add_library(EmberlineDriver SHARED win/driver/EmberlineDriver.cpp win/driver/Emberline.def)
+    configure_file(win/driver/Emberline.rc.in "${CMAKE_BINARY_DIR}/Emberline.rc" @ONLY)   # absolute font paths for rc.exe
+    add_library(EmberlineDriver SHARED win/driver/EmberlineDriver.cpp win/driver/Emberline.def "${CMAKE_BINARY_DIR}/Emberline.rc")
     target_include_directories(EmberlineDriver PRIVATE win/driver "${ASIO_SDK_DIR}/common")
     target_compile_definitions(EmberlineDriver PRIVATE NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
         JUCE_STANDALONE_APPLICATION=0 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_DISPLAY_SPLASH_SCREEN=0

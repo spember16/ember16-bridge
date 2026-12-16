@@ -26,12 +26,18 @@
 #include <memory>
 #include <thread>
 #include <vector>
+#include <functional>
+#include <algorithm>
+namespace Gdiplus { using std::min; using std::max; }   // gdiplus.h wants min / max (NOMINMAX is set)
+#include <objidl.h>
+#include <gdiplus.h>
 
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 static HMODULE g_module = nullptr;
 static std::atomic<long> g_objects { 0 }, g_locks { 0 };
@@ -363,13 +369,35 @@ private:
     bool usingMmcss = false;
     std::thread panelThread;
     std::atomic<HWND> panelWnd { nullptr };
-    HWND pBuf = nullptr, pCush = nullptr, pClock = nullptr, pStatus = nullptr, pNote = nullptr;
-    HFONT pFont = nullptr, pBold = nullptr;
-    long long pLastSwitches = 0; double pLastT = 0.0;
+
+    // ---- [panel] the settings window, drawn by hand with GDI+ in the EMBERLINE Bridge's look (palette and Barlow) ----
     static constexpr int kBufSizes[] = { 64, 128, 256, 512, 1024 };
     static constexpr int kCushions[] = { 5, 10, 15, 20, 30, 40 };
+    enum { idTimer = 1 };
+    enum Hit { hNone = -1, hBuf0 = 0, hCush0 = 10, hClock = 20, hApply = 21, hClose = 22 };
 
-    enum { idBuf = 101, idCush, idClock, idStatus, idApply, idClose, idNote, idTimer = 1 };
+    struct Panel
+    {
+        HWND wnd = nullptr;
+        float s = 1.0f;                                     // DPI scale (logical px -> device px)
+        int bufSel = 1, cushSel = 1, clockSel = 0;          // what is chosen in the window
+        int bufSaved = 1, cushSaved = 1, clockSaved = 0;    // what is saved
+        juce::StringArray outputs;                          // clock choices after "Automatic"
+        juce::String note;
+        int hover = hNone, press = hNone;
+        std::vector<std::pair<int, Gdiplus::RectF>> hits;   // logical rects of the clickable parts
+        long long lastSwitches = 0; double lastT = 0.0, perSec = 0.0;
+        Gdiplus::PrivateFontCollection* fonts = nullptr;
+        bool dirty() const { return bufSel != bufSaved || cushSel != cushSaved || clockSel != clockSaved; }
+    };
+    Panel pnl;
+
+    // palette (the Bridge's ui:: colours)
+    static Gdiplus::Color col (uint32_t argb) { return Gdiplus::Color ((BYTE) (argb >> 24), (BYTE) (argb >> 16), (BYTE) (argb >> 8), (BYTE) argb); }
+    static constexpr uint32_t cBg = 0xff121316, cBg2 = 0xff17191d, cSurface = 0xff1c1e23, cRaised = 0xff24272d, cLine = 0xff2e3138,
+                              cText = 0xffeeeae3, cMuted = 0xff9a9ea6, cDim = 0xff6b6f77, cAccent = 0xffe8622c, cInk = 0xfff08552,
+                              cOk = 0xff8fdcaa, cWarn = 0xfff1c672, cWarnBg = 0xff2a1f14, cRec = 0xffe5484d;
+    static constexpr float kW = 560.0f, kH = 640.0f;
 
     static LRESULT CALLBACK panelProc (HWND h, UINT m, WPARAM wp, LPARAM lp)
     {
@@ -377,17 +405,47 @@ private:
         auto* self = (EmberlineDriver*) GetWindowLongPtrW (h, GWLP_USERDATA);
         if (self != nullptr)
         {
+            auto& p = self->pnl;
+            const float px = (float) (short) LOWORD (lp) / p.s, py = (float) (short) HIWORD (lp) / p.s;
             switch (m)
             {
-                case WM_CREATE: self->panelBuild (h); return 0;
-                case WM_TIMER: self->panelStatus(); return 0;
-                case WM_COMMAND:
-                    if (LOWORD (wp) == idApply) { self->panelApply(); return 0; }
-                    if (LOWORD (wp) == idClose || LOWORD (wp) == IDCANCEL) { DestroyWindow (h); return 0; }
+                case WM_CREATE: p.wnd = h; self->panelOpen(); return 0;
+                case WM_TIMER: self->panelTick(); return 0;
+                case WM_ERASEBKGND: return 1;
+                case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint (h, &ps); self->panelPaint (dc); EndPaint (h, &ps); return 0; }
+                case WM_MOUSEMOVE:
+                {
+                    const int hv = self->panelHit (px, py);
+                    if (hv != p.hover) { p.hover = hv; InvalidateRect (h, nullptr, FALSE); }
+                    TRACKMOUSEEVENT t { sizeof t, TME_LEAVE, h, 0 }; TrackMouseEvent (&t);
+                    SetCursor (LoadCursor (nullptr, hv != hNone ? IDC_HAND : IDC_ARROW));
+                    return 0;
+                }
+                case WM_MOUSELEAVE: p.hover = hNone; InvalidateRect (h, nullptr, FALSE); return 0;
+                case WM_SETCURSOR: if (LOWORD (lp) == HTCLIENT) return TRUE; break;
+                case WM_LBUTTONDOWN: p.press = self->panelHit (px, py); SetCapture (h); InvalidateRect (h, nullptr, FALSE); return 0;
+                case WM_LBUTTONUP:
+                {
+                    ReleaseCapture();
+                    const int at = self->panelHit (px, py), was = p.press;
+                    p.press = hNone;
+                    if (at == was && at != hNone) { self->panelClick (at); return 0; }   // may have closed the window
+                    InvalidateRect (h, nullptr, FALSE);
+                    return 0;
+                }
+                case WM_KEYDOWN:
+                    if (wp == VK_ESCAPE) { DestroyWindow (h); return 0; }
+                    if (wp == VK_RETURN && p.dirty()) { self->panelApply(); return 0; }
                     break;
-                case WM_CTLCOLORSTATIC: SetBkMode ((HDC) wp, TRANSPARENT); return (LRESULT) GetSysColorBrush (COLOR_WINDOW);
+                case WM_DPICHANGED:
+                {
+                    p.s = HIWORD (wp) / 96.0f;
+                    const RECT* r = (const RECT*) lp;
+                    SetWindowPos (h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+                    return 0;
+                }
                 case WM_CLOSE: DestroyWindow (h); return 0;
-                case WM_DESTROY: KillTimer (h, idTimer); self->panelWnd.store (nullptr); PostQuitMessage (0); return 0;
+                case WM_DESTROY: KillTimer (h, idTimer); self->panelWnd.store (nullptr); p.wnd = nullptr; PostQuitMessage (0); return 0;
                 default: break;
             }
         }
@@ -398,155 +456,333 @@ private:
     void panelLoop()
     {
         const bool com = SUCCEEDED (CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED));
-        static const wchar_t* cls = L"EmberlineDriverSettings";
+        // crisp on high-DPI screens even inside a DPI-unaware host: this thread's windows are per-monitor aware
+        using SetCtx = HANDLE (WINAPI*) (HANDLE);
+        if (auto f = (SetCtx) GetProcAddress (GetModuleHandleW (L"user32.dll"), "SetThreadDpiAwarenessContext")) f ((HANDLE) -4);
+        Gdiplus::GdiplusStartupInput gin; ULONG_PTR gtok = 0;
+        const bool gdip = Gdiplus::GdiplusStartup (&gtok, &gin, nullptr) == Gdiplus::Ok;
+        auto* fonts = new Gdiplus::PrivateFontCollection();
+        for (int id = 201; id <= 205; ++id)
+            if (HRSRC r = FindResourceW (g_module, MAKEINTRESOURCEW (id), MAKEINTRESOURCEW (10) /* RT_RCDATA */))
+                if (HGLOBAL g = LoadResource (g_module, r))
+                    fonts->AddMemoryFont (LockResource (g), (INT) SizeofResource (g_module, r));
+        pnl.fonts = fonts;
+
+        static const wchar_t* cls = L"EmberlineDriverSettings2";
         WNDCLASSEXW wc { sizeof wc };
         wc.lpfnWndProc = panelProc; wc.hInstance = g_module; wc.lpszClassName = cls;
-        wc.hCursor = LoadCursor (nullptr, IDC_ARROW); wc.hbrBackground = GetSysColorBrush (COLOR_WINDOW);
+        wc.hCursor = LoadCursor (nullptr, IDC_ARROW); wc.hbrBackground = nullptr;
         RegisterClassExW (&wc);                                                   // fails harmlessly when registered
-        RECT r { 0, 0, 520, 470 };
-        AdjustWindowRectEx (&r, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, WS_EX_DLGMODALFRAME);
-        HWND h = CreateWindowExW (WS_EX_DLGMODALFRAME, cls, L"EMBERLINE settings", WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        using GetDpi = UINT (WINAPI*) (HWND);
+        UINT dpi = 96;
+        if (auto f = (GetDpi) GetProcAddress (GetModuleHandleW (L"user32.dll"), "GetDpiForSystem")) dpi = ((UINT (WINAPI*) ()) f)();
+        pnl.s = dpi / 96.0f;
+        RECT r { 0, 0, (LONG) (kW * pnl.s), (LONG) (kH * pnl.s) };
+        AdjustWindowRectEx (&r, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+        HWND h = CreateWindowExW (0, cls, L"EMBERLINE", WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                   CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, g_module, this);
-        // after this point the loop must not touch the driver object: the host may delete it during a reset request
-        HFONT f1 = pFont, f2 = pBold; pFont = nullptr; pBold = nullptr;
         if (h != nullptr)
         {
+            // a dark title bar on Windows 10 20H1+ / 11 (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
+            using DwmSet = HRESULT (WINAPI*) (HWND, DWORD, LPCVOID, DWORD);
+            if (HMODULE dwm = LoadLibraryW (L"dwmapi.dll"))
+            {
+                if (auto f = (DwmSet) GetProcAddress (dwm, "DwmSetWindowAttribute")) { BOOL on = TRUE; f (h, 20, &on, sizeof on); }
+                FreeLibrary (dwm);
+            }
+            using GetDpiW = UINT (WINAPI*) (HWND);
+            if (auto f = (GetDpiW) GetProcAddress (GetModuleHandleW (L"user32.dll"), "GetDpiForWindow"))
+            {
+                const float s2 = f (h) / 96.0f;
+                if (std::abs (s2 - pnl.s) > 0.01f)
+                {
+                    pnl.s = s2;
+                    RECT r2 { 0, 0, (LONG) (kW * s2), (LONG) (kH * s2) };
+                    AdjustWindowRectEx (&r2, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+                    SetWindowPos (h, nullptr, 0, 0, r2.right - r2.left, r2.bottom - r2.top, SWP_NOMOVE | SWP_NOZORDER);
+                }
+            }
             panelWnd.store (h);
             ShowWindow (h, SW_SHOWNORMAL); SetForegroundWindow (h);
-            MSG msg;
-            while (GetMessageW (&msg, nullptr, 0, 0) > 0)
-                if (! IsDialogMessageW (h, &msg)) { TranslateMessage (&msg); DispatchMessageW (&msg); }
         }
-        if (f1) DeleteObject (f1);
-        if (f2) DeleteObject (f2);
+        // after this point the loop must not touch the driver object: the host may delete it during a reset request
+        MSG msg;
+        if (h != nullptr)
+            while (GetMessageW (&msg, nullptr, 0, 0) > 0) { TranslateMessage (&msg); DispatchMessageW (&msg); }
+        delete fonts;
+        if (gdip) Gdiplus::GdiplusShutdown (gtok);
         if (com) CoUninitialize();
     }
 
-    HWND panelCtl (HWND p, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int hgt, int id, HFONT f)
+    void panelOpen()
     {
-        HWND c = CreateWindowExW (0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, hgt, p, (HMENU) (INT_PTR) id, g_module, nullptr);
-        SendMessageW (c, WM_SETFONT, (WPARAM) f, TRUE);
-        return c;
-    }
-
-    void panelBuild (HWND h)
-    {
-        pFont = CreateFontW (-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        pBold = CreateFontW (-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        HFONT mono = pFont;
-        const int lx = 20, cx = 200, cw = 300;
-        panelCtl (h, L"STATIC", L"The SP-16's network audio (EMBERLINE) as 40 inputs.", 0, lx, 14, 480, 20, -1, pFont);
-
-        panelCtl (h, L"STATIC", L"Buffer size", 0, lx, 52, 170, 20, -1, pBold);
-        pBuf = panelCtl (h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, cx, 48, cw, 200, idBuf, pFont);
-        const int bufNow = (int) readDword ("BufferSize", 128);
-        for (int i = 0; i < 5; ++i)
-        {
-            const juce::String t = juce::String (kBufSizes[i]) + " samples (" + juce::String (kBufSizes[i] * 1000.0 / rate, 1) + " ms)";
-            SendMessageW (pBuf, CB_ADDSTRING, 0, (LPARAM) t.toWideCharPointer());
-            if (kBufSizes[i] == bufNow) SendMessageW (pBuf, CB_SETCURSEL, i, 0);
-        }
-        if (SendMessageW (pBuf, CB_GETCURSEL, 0, 0) < 0) SendMessageW (pBuf, CB_SETCURSEL, 1, 0);
-
-        panelCtl (h, L"STATIC", L"Network cushion", 0, lx, 90, 170, 20, -1, pBold);
-        pCush = panelCtl (h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, cx, 86, cw, 200, idCush, pFont);
-        const int cushNow = (int) std::lround (readReceiveMs());
-        for (int i = 0; i < 6; ++i)
-        {
-            const juce::String t = juce::String (kCushions[i]) + " ms" + (kCushions[i] == 10 ? "  (recommended)" : "");
-            SendMessageW (pCush, CB_ADDSTRING, 0, (LPARAM) t.toWideCharPointer());
-            if (kCushions[i] == cushNow) SendMessageW (pCush, CB_SETCURSEL, i, 0);
-        }
-        if (SendMessageW (pCush, CB_GETCURSEL, 0, 0) < 0) SendMessageW (pCush, CB_SETCURSEL, 1, 0);
-        panelCtl (h, L"STATIC", L"More rides out network hiccups; less is quicker. Raise it if you hear gaps.", 0, cx, 114, cw, 36, -1, pFont);
-
-        panelCtl (h, L"STATIC", L"Clock", 0, lx, 160, 170, 20, -1, pBold);
-        pClock = panelCtl (h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, cx, 156, cw, 240, idClock, pFont);
-        SendMessageW (pClock, CB_ADDSTRING, 0, (LPARAM) L"Automatic (the default output)");
+        auto& p = pnl;
+        const int b = (int) readDword ("BufferSize", 128), c = (int) std::lround (readReceiveMs());
+        p.bufSaved = 1; p.cushSaved = 1;
+        for (int i = 0; i < 5; ++i) if (kBufSizes[i] == b) p.bufSaved = i;
+        for (int i = 0; i < 6; ++i) if (kCushions[i] == c) p.cushSaved = i;
+        p.outputs = realOutputs();
         const juce::String want = readString ("ClockDevice");
-        int sel = 0;
-        const auto outs = realOutputs();
-        for (int i = 0; i < outs.size(); ++i)
-        {
-            SendMessageW (pClock, CB_ADDSTRING, 0, (LPARAM) outs[i].toWideCharPointer());
-            if (want.isNotEmpty() && sel == 0 && outs[i].containsIgnoreCase (want)) sel = i + 1;
-        }
-        SendMessageW (pClock, CB_SETCURSEL, sel, 0);
-        panelCtl (h, L"STATIC", L"An output this app is not also using through ASIO (e.g. the motherboard's), so its pace is exact.", 0, cx, 184, cw, 36, -1, pFont);
-
-        panelCtl (h, L"STATIC", L"Now", 0, lx, 232, 170, 20, -1, pBold);
-        pStatus = panelCtl (h, L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_BORDER, lx, 256, 480, 150, idStatus, mono);
-
-        pNote = panelCtl (h, L"STATIC", L"", 0, lx, 424, 280, 36, idNote, pFont);
-        panelCtl (h, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, 310, 424, 90, 30, idApply, pFont);
-        panelCtl (h, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, 410, 424, 90, 30, idClose, pFont);
-        pLastSwitches = switches; pLastT = juce::Time::getMillisecondCounterHiRes();
-        panelStatus();
-        SetTimer (h, idTimer, 500, nullptr);
+        p.clockSaved = 0;
+        for (int i = 0; i < p.outputs.size() && want.isNotEmpty(); ++i) if (p.outputs[i].containsIgnoreCase (want)) { p.clockSaved = i + 1; break; }
+        p.bufSel = p.bufSaved; p.cushSel = p.cushSaved; p.clockSel = p.clockSaved;
+        p.lastSwitches = switches; p.lastT = juce::Time::getMillisecondCounterHiRes();
+        SetTimer (p.wnd, idTimer, 500, nullptr);
     }
 
-    void panelStatus()
+    void panelTick()
     {
-        if (pStatus == nullptr) return;
-        juce::String t;
+        auto& p = pnl;
         const double now = juce::Time::getMillisecondCounterHiRes();
         const long long sw = switches;
-        const double perSec = now > pLastT + 100.0 ? (double) (sw - pLastSwitches) * 1000.0 / (now - pLastT) : 0.0;
-        pLastSwitches = sw; pLastT = now;
-        juce::String clock (clockInfo);
-        if (clock.contains ("chosen ")) clock = clock.fromFirstOccurrenceOf ("chosen ", false, false);
-        if (! running.load()) t << "Not running (the host has not started the driver).\r\n";
-        else
+        if (now > p.lastT + 100.0) p.perSec = (double) (sw - p.lastSwitches) * 1000.0 / (now - p.lastT);
+        p.lastSwitches = sw; p.lastT = now;
+        InvalidateRect (p.wnd, nullptr, FALSE);
+    }
+
+    int panelHit (float x, float y) const
+    {
+        for (auto& [id, r] : pnl.hits)
+            if (r.Contains (x, y) && ! (id == hApply && ! pnl.dirty())) return id;
+        return hNone;
+    }
+
+    void panelClick (int id)
+    {
+        auto& p = pnl;
+        if (id >= hBuf0 && id < hBuf0 + 5) p.bufSel = id - hBuf0;
+        else if (id >= hCush0 && id < hCush0 + 6) p.cushSel = id - hCush0;
+        else if (id == hClock)
         {
-            t << "Clock: " << clock.upToFirstOccurrenceOf (", buffer", false, false) << "\r\n";
-            t << "Pace " << juce::String (rx != nullptr ? rx->devRateNow.load() : 0.0, 0) << " Hz, "
-              << juce::String (perSec, 0) << " buffers/s of " << juce::String (rate / juce::jmax (1L, bufSize), 0)
-              << ", work " << juce::String (hostCalls.load() > 0 ? fillUsSum.load() / 1000.0 / hostCalls.load() : 0.0, 2)
-              << " ms of " << juce::String (bufSize * 1000.0 / rate, 2) << " per buffer\r\n";
+            HMENU m = CreatePopupMenu();
+            AppendMenuW (m, MF_STRING | (p.clockSel == 0 ? MF_CHECKED : 0), 1, L"Automatic (the default output)");
+            AppendMenuW (m, MF_SEPARATOR, 0, nullptr);
+            for (int i = 0; i < p.outputs.size(); ++i)
+                AppendMenuW (m, MF_STRING | (p.clockSel == i + 1 ? MF_CHECKED : 0), (UINT_PTR) (i + 2), p.outputs[i].toWideCharPointer());
+            for (auto& [hid, r] : p.hits)
+                if (hid == hClock)
+                {
+                    POINT pt { (LONG) (r.X * p.s), (LONG) ((r.Y + r.Height) * p.s) };
+                    ClientToScreen (p.wnd, &pt);
+                    const int k = (int) TrackPopupMenu (m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, p.wnd, nullptr);
+                    if (k == 1) p.clockSel = 0; else if (k >= 2) p.clockSel = k - 1;
+                    break;
+                }
+            DestroyMenu (m);
         }
-        if (rx != nullptr)
+        else if (id == hClose) { DestroyWindow (p.wnd); return; }
+        else if (id == hApply) { panelApply(); return; }
+        p.note = {};
+        InvalidateRect (p.wnd, nullptr, FALSE);
+    }
+
+    // ---- drawing helpers (logical px; the Graphics carries the DPI scale) ----
+    static void roundRect (Gdiplus::GraphicsPath& path, Gdiplus::RectF r, float rad)
+    {
+        const float d = rad * 2.0f;
+        path.AddArc (r.X, r.Y, d, d, 180, 90);
+        path.AddArc (r.X + r.Width - d, r.Y, d, d, 270, 90);
+        path.AddArc (r.X + r.Width - d, r.Y + r.Height - d, d, d, 0, 90);
+        path.AddArc (r.X, r.Y + r.Height - d, d, d, 90, 90);
+        path.CloseFigure();
+    }
+    static void fillRound (Gdiplus::Graphics& g, Gdiplus::RectF r, float rad, uint32_t c)
+    {
+        Gdiplus::GraphicsPath path; roundRect (path, r, rad);
+        Gdiplus::SolidBrush b (col (c)); g.FillPath (&b, &path);
+    }
+    static void strokeRound (Gdiplus::Graphics& g, Gdiplus::RectF r, float rad, uint32_t c)
+    {
+        Gdiplus::GraphicsPath path; roundRect (path, r, rad);
+        Gdiplus::Pen pen (col (c), 1.0f); g.DrawPath (&pen, &path);
+    }
+    std::unique_ptr<Gdiplus::Font> font (const wchar_t* family, float px, int style = Gdiplus::FontStyleRegular) const
+    {
+        if (pnl.fonts != nullptr)
         {
-            bool any = false;
-            for (auto& s : rx->streams())
+            Gdiplus::FontFamily f (family, pnl.fonts);
+            if (f.IsAvailable()) return std::make_unique<Gdiplus::Font> (&f, px, style, Gdiplus::UnitPixel);
+        }
+        Gdiplus::FontFamily f (L"Segoe UI");
+        return std::make_unique<Gdiplus::Font> (&f, px, style, Gdiplus::UnitPixel);
+    }
+    static void text (Gdiplus::Graphics& g, const juce::String& t, const Gdiplus::Font& f, uint32_t c, Gdiplus::RectF r,
+                      Gdiplus::StringAlignment h = Gdiplus::StringAlignmentNear, Gdiplus::StringAlignment v = Gdiplus::StringAlignmentCenter)
+    {
+        Gdiplus::StringFormat sf; sf.SetAlignment (h); sf.SetLineAlignment (v);
+        sf.SetTrimming (Gdiplus::StringTrimmingEllipsisCharacter); sf.SetFormatFlags (Gdiplus::StringFormatFlagsNoWrap);
+        Gdiplus::SolidBrush b (col (c));
+        g.DrawString (t.toWideCharPointer(), -1, &f, r, &sf, &b);
+    }
+
+    void panelPaint (HDC dc)
+    {
+        auto& p = pnl;
+        RECT cr; GetClientRect (p.wnd, &cr);
+        Gdiplus::Bitmap bmp (juce::jmax (1L, cr.right), juce::jmax (1L, cr.bottom), PixelFormat32bppPARGB);
+        Gdiplus::Graphics g (&bmp);
+        g.SetSmoothingMode (Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint (Gdiplus::TextRenderingHintAntiAliasGridFit);
+        g.SetPixelOffsetMode (Gdiplus::PixelOffsetModeHalf);
+        g.ScaleTransform (p.s, p.s);
+        p.hits.clear();
+        auto add = [&] (int id, Gdiplus::RectF r) { p.hits.push_back ({ id, r }); };
+        using SA = Gdiplus::StringAlignment;
+
+        auto fTitle = font (L"Barlow Condensed", 24.0f, Gdiplus::FontStyleBold);
+        auto fLabel = font (L"Barlow Condensed SemiBold", 13.0f);
+        auto fBody = font (L"Barlow", 14.0f);
+        auto fSmall = font (L"Barlow", 12.5f);
+        auto fMed = font (L"Barlow Medium", 14.0f);
+        auto fSeg = font (L"Barlow SemiBold", 14.0f);
+        auto fStat = font (L"Barlow SemiBold", 22.0f);
+
+        { Gdiplus::SolidBrush b (col (cBg)); g.FillRectangle (&b, 0.0f, 0.0f, kW, kH); }
+
+        // header: wordmark + live status pill
+        { Gdiplus::SolidBrush b (col (cBg2)); g.FillRectangle (&b, 0.0f, 0.0f, kW, 72.0f); }
+        { Gdiplus::SolidBrush b (col (cLine)); g.FillRectangle (&b, 0.0f, 72.0f, kW, 1.0f); }
+        text (g, "EMBERLINE", *fTitle, cText, { 24.0f, 14.0f, 260.0f, 28.0f });
+        text (g, "SP-16 network audio as 40 inputs", *fSmall, cMuted, { 24.0f, 42.0f, 300.0f, 18.0f });
+        int alive = 0; bool anyGap = false;
+        std::vector<std::shared_ptr<bridge::Stream>> streams;
+        if (rx != nullptr) for (auto& st : rx->streams()) if (st->alive()) { streams.push_back (st); ++alive; }
+        juce::String pill; uint32_t pc = cDim;
+        if (! running.load()) pill = "Not started";
+        else if (alive == 0) { pill = "No SP-16 audio"; pc = cWarn; }
+        else { pill = "Receiving " + juce::String (alive) + (alive == 1 ? " stream" : " streams"); pc = cOk; }
+        {
+            Gdiplus::RectF tb; Gdiplus::StringFormat sf;
+            g.MeasureString (pill.toWideCharPointer(), -1, fMed.get(), Gdiplus::PointF (0, 0), &sf, &tb);
+            const float w = tb.Width + 40.0f, x = kW - 24.0f - w;
+            fillRound (g, { x, 22.0f, w, 30.0f }, 15.0f, cSurface);
+            strokeRound (g, { x, 22.0f, w, 30.0f }, 15.0f, cLine);
+            Gdiplus::SolidBrush dot (col (pc)); g.FillEllipse (&dot, x + 14.0f, 33.0f, 8.0f, 8.0f);
+            text (g, pill, *fMed, cText, { x + 28.0f, 22.0f, w - 30.0f, 30.0f });
+        }
+
+        // a row of segments: label above, caption on the right of the label
+        auto segments = [&] (float y, const char* label, const juce::String& caption, int n, int sel, int saved, int idBase,
+                             std::function<juce::String (int)> name)
+        {
+            text (g, juce::String (label).toUpperCase(), *fLabel, cMuted, { 24.0f, y, 200.0f, 18.0f });
+            text (g, caption, *fSmall, cDim, { 230.0f, y, kW - 254.0f, 18.0f }, SA::StringAlignmentFar);
+            const float top = y + 24.0f, h = 36.0f, gap = 6.0f, w = (kW - 48.0f - gap * (n - 1)) / n;
+            for (int i = 0; i < n; ++i)
             {
-                if (! s->alive()) continue;
-                if (! any) { t << "\r\n"; any = true; }
-                t << s->name.paddedRight (' ', 13) << " cushion " << juce::String (s->fillMs.load(), 1).paddedLeft (' ', 5) << " ms   gaps "
-                  << s->underruns.load() << "   lost " << s->lost.load();
-                if (s->leader == nullptr && s->groupLag.load() > 0) t << "   (last stream " << juce::String (s->groupLag.load() * 1000.0 / s->inRate, 1) << " ms behind)";
-                t << "\r\n";
+                const Gdiplus::RectF r { 24.0f + i * (w + gap), top, w, h };
+                const bool on = i == sel, hov = p.hover == idBase + i;
+                fillRound (g, r, 8.0f, on ? cAccent : hov ? cRaised : cSurface);
+                if (! on) strokeRound (g, r, 8.0f, hov ? cDim : cLine);
+                text (g, name (i), *fSeg, on ? cBg : cText, r, SA::StringAlignmentCenter);
+                if (i == saved && ! on) { Gdiplus::SolidBrush b (col (cAccent)); g.FillEllipse (&b, r.X + r.Width / 2 - 2.5f, r.Y + r.Height - 8.0f, 5.0f, 5.0f); }
+                add (idBase + i, r);
             }
-            if (! any) t << "\r\nNo SP-16 audio. On the SP-16: UTILITY > NETWORK AUDIO, SEND TO this computer.\r\n";
+        };
+        const double bufMs = kBufSizes[p.bufSel] * 1000.0 / rate;
+        segments (92.0f, "Buffer size", juce::String (bufMs, 1) + " ms per buffer at " + juce::String ((int) rate / 1000) + " kHz", 5, p.bufSel,
+                  p.bufSaved, hBuf0, [] (int i) { return juce::String (kBufSizes[i]); });
+        segments (168.0f, "Network cushion", "Raise it if you hear gaps; 10 ms suits a wired network", 6, p.cushSel, p.cushSaved, hCush0,
+                  [] (int i) { return juce::String (kCushions[i]) + " ms"; });
+
+        // clock picker
+        {
+            const float y = 244.0f;
+            text (g, "CLOCK", *fLabel, cMuted, { 24.0f, y, 200.0f, 18.0f });
+            text (g, "Pick an output this app is not using through ASIO", *fSmall, cDim, { 230.0f, y, kW - 254.0f, 18.0f }, SA::StringAlignmentFar);
+            const Gdiplus::RectF r { 24.0f, y + 24.0f, kW - 48.0f, 36.0f };
+            const bool hov = p.hover == hClock;
+            fillRound (g, r, 8.0f, hov ? cRaised : cSurface);
+            strokeRound (g, r, 8.0f, hov ? cDim : cLine);
+            const juce::String now = p.clockSel == 0 ? juce::String ("Automatic (the default output)") : p.outputs[p.clockSel - 1];
+            text (g, now, *fBody, cText, { r.X + 14.0f, r.Y, r.Width - 48.0f, r.Height });
+            Gdiplus::Pen chev (col (cMuted), 1.6f); chev.SetLineJoin (Gdiplus::LineJoinRound);
+            const float cx = r.X + r.Width - 20.0f, cy = r.Y + r.Height / 2;
+            Gdiplus::PointF pts[3] = { { cx - 5.0f, cy - 2.5f }, { cx, cy + 2.5f }, { cx + 5.0f, cy - 2.5f } };
+            g.DrawLines (&chev, pts, 3);
+            add (hClock, r);
         }
-        // keep the scroll position while it updates
-        const int first = (int) SendMessageW (pStatus, EM_GETFIRSTVISIBLELINE, 0, 0);
-        SetWindowTextW (pStatus, t.toWideCharPointer());
-        SendMessageW (pStatus, EM_LINESCROLL, 0, first);
+
+        // live
+        { Gdiplus::SolidBrush b (col (cLine)); g.FillRectangle (&b, 24.0f, 322.0f, kW - 48.0f, 1.0f); }
+        text (g, "LIVE", *fLabel, cMuted, { 24.0f, 334.0f, 200.0f, 18.0f });
+        {
+            const double pace = rx != nullptr ? rx->devRateNow.load() : 0.0;
+            const double work = hostCalls.load() > 0 ? fillUsSum.load() / 1000.0 / hostCalls.load() : 0.0, budget = bufSize > 0 ? bufSize * 1000.0 / rate : 0.0;
+            const double want = bufSize > 0 ? rate / bufSize : 0.0;
+            const juce::String v[3] = { running.load() && pace > 0 ? juce::String (pace, 0) : juce::String ("-"),
+                                        running.load() ? juce::String (p.perSec, 0) : juce::String ("-"),
+                                        running.load() ? juce::String (work, 2) : juce::String ("-") };
+            const juce::String u[3] = { "Hz pace", "buffers/s of " + juce::String (want, 0), "ms work of " + juce::String (budget, 2) };
+            const bool good[3] = { pace > 0 && std::abs (pace - rate) < rate * 0.002, want > 0 && std::abs (p.perSec - want) < want * 0.02, budget > 0 && work < budget * 0.5 };
+            const float w = (kW - 48.0f - 2 * 8.0f) / 3;
+            for (int i = 0; i < 3; ++i)
+            {
+                const Gdiplus::RectF r { 24.0f + i * (w + 8.0f), 358.0f, w, 62.0f };
+                fillRound (g, r, 10.0f, cSurface);
+                text (g, v[i], *fStat, running.load() ? (good[i] ? cText : cWarn) : cDim, { r.X + 14.0f, r.Y + 6.0f, r.Width - 20.0f, 30.0f });
+                text (g, u[i], *fSmall, cMuted, { r.X + 14.0f, r.Y + 36.0f, r.Width - 20.0f, 18.0f });
+            }
+        }
+
+        // streams: name, cushion meter (0-40 ms), gaps, lost
+        {
+            float y = 436.0f;
+            if (streams.empty())
+                text (g, running.load() ? "Nothing from an SP-16. On the unit: UTILITY > NETWORK AUDIO, SEND TO this computer."
+                                        : "Start the driver in your audio app to see the SP-16's streams.",
+                      *fBody, cMuted, { 24.0f, y, kW - 48.0f, 24.0f });
+            for (size_t i = 0; i < streams.size() && i < 6; ++i, y += 30.0f)
+            {
+                auto& st = streams[i];
+                const float ms = st->fillMs.load();
+                const int gaps = st->underruns.load(), lost = st->lost.load();
+                anyGap = anyGap || gaps > 0;
+                text (g, st->name.startsWith ("SP16-") ? st->name.substring (5) : st->name, *fMed, cText, { 24.0f, y, 120.0f, 24.0f });
+                const Gdiplus::RectF track { 148.0f, y + 9.0f, 210.0f, 6.0f };
+                fillRound (g, track, 3.0f, cRaised);
+                const float f = juce::jlimit (0.0f, 1.0f, ms / 40.0f);
+                if (f > 0.0f) fillRound (g, { track.X, track.Y, juce::jmax (6.0f, track.Width * f), track.Height }, 3.0f, ms < 3.0f ? cWarn : cOk);
+                text (g, juce::String (ms, 1) + " ms", *fSmall, cText, { 366.0f, y, 60.0f, 24.0f });
+                text (g, "gaps " + juce::String (gaps) + "   lost " + juce::String (lost), *fSmall, gaps > 0 || lost > 0 ? cMuted : cDim,
+                      { 428.0f, y, kW - 452.0f, 24.0f }, SA::StringAlignmentFar);
+            }
+        }
+
+        // footer
+        { Gdiplus::SolidBrush b (col (cBg2)); g.FillRectangle (&b, 0.0f, kH - 72.0f, kW, 72.0f); }
+        { Gdiplus::SolidBrush b (col (cLine)); g.FillRectangle (&b, 0.0f, kH - 72.0f, kW, 1.0f); }
+        {
+            const juce::String n = p.note.isNotEmpty() ? p.note : p.dirty() ? juce::String ("Changes not applied yet") : juce::String ("Saved settings in use");
+            text (g, n, *fSmall, p.note.isNotEmpty() ? cOk : p.dirty() ? cInk : cDim, { 24.0f, kH - 72.0f, 250.0f, 72.0f });
+            const Gdiplus::RectF close { kW - 24.0f - 210.0f, kH - 54.0f, 96.0f, 36.0f }, apply { kW - 24.0f - 106.0f, kH - 54.0f, 106.0f, 36.0f };
+            fillRound (g, close, 8.0f, p.hover == hClose ? cRaised : cSurface);
+            strokeRound (g, close, 8.0f, cLine);
+            text (g, "Close", *fSeg, cText, close, SA::StringAlignmentCenter);
+            const bool can = p.dirty();
+            fillRound (g, apply, 8.0f, can ? (p.hover == hApply ? cInk : cAccent) : cSurface);
+            if (! can) strokeRound (g, apply, 8.0f, cLine);
+            text (g, "Apply", *fSeg, can ? cBg : cDim, apply, SA::StringAlignmentCenter);
+            add (hClose, close); add (hApply, apply);
+        }
+
+        Gdiplus::Graphics screen (dc);
+        screen.DrawImage (&bmp, 0, 0);
     }
 
     void panelApply()
     {
-        const int b = (int) SendMessageW (pBuf, CB_GETCURSEL, 0, 0), c = (int) SendMessageW (pCush, CB_GETCURSEL, 0, 0);
-        const int k = (int) SendMessageW (pClock, CB_GETCURSEL, 0, 0);
-        bool ok = true;
-        if (b >= 0) ok = writeDword ("BufferSize", (DWORD) kBufSizes[b]) && ok;
-        if (c >= 0) ok = writeDword ("ReceiveMs", (DWORD) kCushions[c]) && ok;
-        juce::String dev;
-        if (k > 0)
-        {
-            const int len = (int) SendMessageW (pClock, CB_GETLBTEXTLEN, k, 0);
-            std::vector<wchar_t> buf ((size_t) juce::jmax (1, len + 1), 0);
-            SendMessageW (pClock, CB_GETLBTEXT, k, (LPARAM) buf.data());
-            dev = juce::String (buf.data());
-        }
-        ok = writeString ("ClockDevice", dev) && ok;
-        // ask the host to restart the driver with them (ASIO kAsioResetRequest). The note is written first and nothing
+        auto& p = pnl;
+        bool ok = writeDword ("BufferSize", (DWORD) kBufSizes[p.bufSel]);
+        ok = writeDword ("ReceiveMs", (DWORD) kCushions[p.cushSel]) && ok;
+        ok = writeString ("ClockDevice", p.clockSel > 0 ? p.outputs[p.clockSel - 1] : juce::String()) && ok;
+        if (ok) { p.bufSaved = p.bufSel; p.cushSaved = p.cushSel; p.clockSaved = p.clockSel; }
+        // ask the host to restart the driver with them (ASIO kAsioResetRequest). The note is shown first and nothing
         // of this object is used after the request: a host may delete the driver before the call returns
         ASIOCallbacks* const host = cb;
         const bool canReset = ok && host != nullptr && host->asioMessage != nullptr && host->asioMessage (kAsioSelectorSupported, kAsioResetRequest, nullptr, nullptr) == 1;
-        SetWindowTextW (pNote, ! ok ? L"Could not save the settings."
-                               : canReset ? L"Saved. The app is restarting the driver."
-                                          : L"Saved. Restart the driver in your app (or reopen the app).");
+        p.note = ! ok ? "Could not save the settings" : canReset ? "Applied: the app is restarting the driver" : "Saved: restart the driver in your app";
+        InvalidateRect (p.wnd, nullptr, FALSE); UpdateWindow (p.wnd);
         if (canReset) host->asioMessage (kAsioResetRequest, 0, nullptr, nullptr);
     }
     ASIOTime asioTime {};
