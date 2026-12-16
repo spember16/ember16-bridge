@@ -527,28 +527,60 @@ private:
         if (FAILED (client->Start())) { CloseHandle (ev); setClockInfo ("timer (" + devName + " would not start)"); return false; }
         setClockInfo ("outputs: " + survey + " | chosen WASAPI \"" + devName + "\", buffer " + juce::String ((int) total) + " frames, " + (usingMmcss ? "MMCSS" : "time-critical") + ", event every " + juce::String (period) + " frames at " + juce::String ((int) engineRate)
                       + " Hz (" + juce::String (period * 1000.0 / engineRate, 2) + " ms), ASIO buffer " + juce::String (bufSize) + " at " + juce::String ((int) rate));
+        // [even] the device's events (every 10 ms here) only add CREDIT: the frames it played, at our rate. The buffers
+        // themselves go out one per buffer period on a high-resolution timer, like a real card's interrupts: a host
+        // that resamples us to its own clock (VB-Audio Matrix) got 4 at once then nothing for 10 ms, which crackled.
+        // Never ahead of the credit (the pace stays the device's); a backlog over 2 buffers goes out at once.
         const double ratio = rate / engineRate, expectUs = period * 1.0e6 / engineRate;
-        double owed = 0.0;
+        const double periodTicks = (double) bufSize / rate * (double) qpf.QuadPart;
+        HANDLE timer = CreateWaitableTimerExW (nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (timer == nullptr) timer = CreateWaitableTimerW (nullptr, FALSE, nullptr);
+        double owed = 0.0, nextDue = 0.0;
         LARGE_INTEGER last; QueryPerformanceCounter (&last);
         bool ok = true;
-        while (running.load())
+        auto credit = [&]() -> bool
         {
-            if (WaitForSingleObject (ev, 200) != WAIT_OBJECT_0) { ok = false; break; }   // the device stopped / vanished
             LARGE_INTEGER now; QueryPerformanceCounter (&now);
             const long long gapUs = (now.QuadPart - last.QuadPart) * 1000000LL / qpf.QuadPart; last = now;
             const long long lateUs = gapUs - (long long) expectUs;
             if (lateUs > maxLateUs.load()) maxLateUs.store (lateUs);
             UINT32 pad = 0;
-            if (FAILED (client->GetCurrentPadding (&pad))) { ok = false; break; }
+            if (FAILED (client->GetCurrentPadding (&pad))) return false;
             if (pad == 0) ++dryTicks;                                    // the device had nothing left: frames went uncounted
             const UINT32 nfree = total - pad;
             writeSilence (nfree);
             owed += nfree * ratio;
-            // everything the device played is owed (late ticks catch up, so the long-run pace is the device's); only a
-            // real stall (over 100 ms) is skipped instead of handed over in one burst
+            // only a real stall (over 100 ms) is skipped instead of handed over
             if (owed > 0.1 * rate + bufSize) { ++lateCount; owed = std::fmod (owed, (double) bufSize); }
-            while (owed >= bufSize && running.load()) { fire (now); owed -= bufSize; }
+            return true;
+        };
+        while (running.load())
+        {
+            LARGE_INTEGER now; QueryPerformanceCounter (&now);
+            if (owed >= bufSize)
+            {
+                if (nextDue <= 0.0) nextDue = (double) now.QuadPart;
+                const double left = nextDue - (double) now.QuadPart;
+                if (left <= 0.0 || owed >= 2.0 * bufSize)
+                {   // due (or behind): one buffer now, the next one a period later
+                    fire (now); owed -= bufSize;
+                    nextDue = juce::jmax (nextDue + periodTicks, (double) now.QuadPart - periodTicks);
+                    continue;
+                }
+                LARGE_INTEGER rel; rel.QuadPart = -(long long) (left * 1.0e7 / (double) qpf.QuadPart);   // 100 ns, relative
+                HANDLE hs[2] = { ev, timer };
+                DWORD w = WAIT_TIMEOUT;
+                if (timer != nullptr && SetWaitableTimer (timer, &rel, 0, nullptr, nullptr, FALSE)) w = WaitForMultipleObjects (2, hs, FALSE, 200);
+                else { Sleep (1); continue; }
+                if (w == WAIT_OBJECT_0) { if (! credit()) { ok = false; break; } }
+                else if (w != WAIT_OBJECT_0 + 1) { ok = false; break; }
+                continue;
+            }
+            // no credit: wait for the device
+            if (WaitForSingleObject (ev, 200) != WAIT_OBJECT_0) { ok = false; break; }   // the device stopped / vanished
+            if (! credit()) { ok = false; break; }
         }
+        if (timer != nullptr) CloseHandle (timer);
         client->Stop();
         CloseHandle (ev);
         if (! ok && running.load()) { setClockInfo ("timer (" + devName + " stopped delivering)"); return false; }
