@@ -34,4 +34,7 @@ Build (JUCE 9, CMake): `cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Rele
 (`tests/vban_send.h` is a copy of EMBER16's sender): `tests/fake_sp16.sh`, then `build/test/fake/fake_sp16 [seconds] [tracks 0/1] [host]`.
 
 VBAN: VB-Audio's protocol, public and free to implement (spec revision 13). Licence: AGPL-3.0, as EMBER16.
+Windows ASIO output (Driver = ASIO): lowest latency into an ASIO host, for example VB-Audio Matrix's virtual ASIO
+input. Built with the Steinberg ASIO SDK 2.3.4 under its GPLv3 option (the SDK is downloaded at build time, not stored
+here). ASIO is a trademark of Steinberg Media Technologies GmbH.
 Fonts: Barlow and Barlow Condensed (The Barlow Project Authors), SIL Open Font License 1.1, see `Resources/fonts/OFL.txt`.

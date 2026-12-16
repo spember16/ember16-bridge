@@ -16,9 +16,17 @@ jobs:
           repository: juce-framework/JUCE
           ref: 9.0.6
           path: juce
+      - name: "Steinberg ASIO SDK 2.3.4 (GPLv3 option; Windows ASIO output; checked by SHA-256)"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -UseBasicParsing -Uri https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.4_2025-10-15.zip -OutFile asiosdk.zip
+          $h = (Get-FileHash asiosdk.zip -Algorithm SHA256).Hash
+          if ($h -ne 'D5EBF0C20DD2C5F43771FD0C1418F4B361BF52434EE670097CFA6B3A335E2ECA') { throw "ASIO SDK hash mismatch: $h" }
+          Expand-Archive asiosdk.zip -DestinationPath asiosdk
       - name: Configure
         if: runner.os != 'macOS'
-        run: cmake -S . -B build -DJUCE_DIR="${{ github.workspace }}/juce" -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -DJUCE_DIR="${{ github.workspace }}/juce" -DCMAKE_BUILD_TYPE=Release -DASIO_SDK_DIR="${{ github.workspace }}/asiosdk/ASIOSDK"
       - name: "Configure (macOS: universal, Intel + Apple Silicon, macOS 11+)"
         if: runner.os == 'macOS'
         run: cmake -S . -B build -DJUCE_DIR="${{ github.workspace }}/juce" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0

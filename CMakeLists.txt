@@ -16,8 +16,20 @@ juce_generate_juce_header(Ember16Bridge)
 target_sources(Ember16Bridge PRIVATE Source/Main.cpp)
 target_compile_features(Ember16Bridge PRIVATE cxx_std_17)
 target_compile_definitions(Ember16Bridge PRIVATE
-    JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_APPLICATION_NAME_STRING="EMBERLINE Bridge" JUCE_APPLICATION_VERSION_STRING="0.2.1"
-    JUCE_DISPLAY_SPLASH_SCREEN=0 JUCE_ASIO=0)
+    JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_APPLICATION_NAME_STRING="EMBERLINE Bridge" JUCE_APPLICATION_VERSION_STRING="0.2.2"
+    JUCE_DISPLAY_SPLASH_SCREEN=0)
+# Windows: ASIO output (lowest latency into an ASIO host such as VB-Matrix's virtual ASIO) when the Steinberg ASIO SDK
+# is given: -DASIO_SDK_DIR=<folder with common/iasiodrv.h>. The SDK is used under its GPLv3 option (compatible with this
+# app's AGPLv3) and is not stored in this repository; CI downloads it. ASIO is a trademark of Steinberg Media
+# Technologies GmbH.
+set(ASIO_SDK_DIR "" CACHE PATH "Steinberg ASIO SDK (Windows only)")
+if(WIN32 AND ASIO_SDK_DIR AND EXISTS "${ASIO_SDK_DIR}/common/iasiodrv.h")
+    target_compile_definitions(Ember16Bridge PRIVATE JUCE_ASIO=1)
+    target_include_directories(Ember16Bridge PRIVATE "${ASIO_SDK_DIR}/common")
+    message(STATUS "EMBERLINE Bridge: ASIO output on (${ASIO_SDK_DIR})")
+else()
+    target_compile_definitions(Ember16Bridge PRIVATE JUCE_ASIO=0)
+endif()
 target_link_libraries(Ember16Bridge PRIVATE
     EmberlineFonts juce::juce_audio_formats
     juce::juce_audio_utils juce::juce_audio_devices juce::juce_gui_basics
