@@ -319,14 +319,17 @@ private:
                 const long long left = due - now.QuadPart;
                 if (left <= 0) break;
                 const long long leftUs = left * 1000000LL / f.QuadPart;
-                if (leftUs > 1500 && timer != nullptr)
+                // no busy-waiting: MMCSS demotes a "Pro Audio" thread that burns CPU (measured: 12 ms stalls, ~12 a
+                // second, on the desktop only). The high-resolution timer wakes us at the deadline; within 0.2 ms of
+                // it we fire (a hair early is harmless: the pace stays tied to the start, not to the last wake-up)
+                if (leftUs <= 200) break;
+                if (timer != nullptr)
                 {
-                    LARGE_INTEGER rel; rel.QuadPart = -(long long) ((leftUs - 1000) * 10);   // wake ~1 ms early (100 ns units)
+                    LARGE_INTEGER rel; rel.QuadPart = -(long long) ((leftUs - 100) * 10);    // 100 ns units, relative
                     SetWaitableTimer (timer, &rel, 0, nullptr, nullptr, FALSE);
-                    WaitForSingleObject (timer, 20);
+                    WaitForSingleObject (timer, 50);
                 }
-                else if (leftUs > 300) Sleep (0);
-                else YieldProcessor();
+                else Sleep (1);
                 if (! running.load()) break;
             }
             if (! running.load()) break;
