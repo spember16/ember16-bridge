@@ -192,7 +192,11 @@ public:
     }
     ASIOError getBufferSize (long* minS, long* maxS, long* pref, long* gran) override
     {
-        if (minS) *minS = 32; if (maxS) *maxS = 2048; if (pref) *pref = 128; if (gran) *gran = -1;   // powers of two
+        // BufferSize (DWORD, HKCU\Software\EMBER16\EMBERLINE): offered as the only size, so hosts without a way to pick
+        // one (VB-Audio Matrix asks the driver's control panel) use it. Default 128.
+        DWORD b = readDword ("BufferSize", 128);
+        if (b < 32 || b > 2048) b = 128;
+        if (minS) *minS = (long) b; if (maxS) *maxS = (long) b; if (pref) *pref = (long) b; if (gran) *gran = 0;
         return ASE_OK;
     }
     ASIOError canSampleRate (ASIOSampleRate r) override { return r == 44100.0 || r == 48000.0 || r == 88200.0 || r == 96000.0 ? ASE_OK : ASE_NoClock; }
