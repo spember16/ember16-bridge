@@ -30,6 +30,8 @@
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 
 static HMODULE g_module = nullptr;
 static std::atomic<long> g_objects { 0 }, g_locks { 0 };
@@ -126,6 +128,55 @@ template <typename T> struct Com
     T* operator->() const { return p; }
     T** put() { if (p != nullptr) { p->Release(); p = nullptr; } return &p; }
 };
+bool writeDword (const char* name, DWORD v)
+{
+    HKEY k = nullptr;
+    if (RegCreateKeyExA (HKEY_CURRENT_USER, "Software\\EMBER16\\EMBERLINE", 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    const bool ok = RegSetValueExA (k, name, 0, REG_DWORD, (const BYTE*) &v, sizeof v) == ERROR_SUCCESS;
+    RegCloseKey (k);
+    return ok;
+}
+bool writeString (const char* name, const juce::String& v)
+{
+    HKEY k = nullptr;
+    if (RegCreateKeyExA (HKEY_CURRENT_USER, "Software\\EMBER16\\EMBERLINE", 0, nullptr, 0, KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS) return false;
+    const char* t = v.toRawUTF8();
+    const bool ok = RegSetValueExA (k, name, 0, REG_SZ, (const BYTE*) t, (DWORD) lstrlenA (t) + 1) == ERROR_SUCCESS;
+    RegCloseKey (k);
+    return ok;
+}
+
+// the real outputs (what the clock can follow), by friendly name; the caller has COM initialised
+juce::StringArray realOutputs()
+{
+    juce::StringArray names;
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED (CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof (IMMDeviceEnumerator), (void**) &en))) return names;
+    IMMDeviceCollection* all = nullptr; UINT count = 0;
+    if (SUCCEEDED (en->EnumAudioEndpoints (eRender, DEVICE_STATE_ACTIVE, &all))) all->GetCount (&count);
+    static const PROPERTYKEY kName = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+    for (UINT i = 0; i < count; ++i)
+    {
+        IMMDevice* d = nullptr;
+        if (FAILED (all->Item (i, &d))) continue;
+        IPropertyStore* ps = nullptr;
+        if (SUCCEEDED (d->OpenPropertyStore (STGM_READ, &ps)))
+        {
+            PROPVARIANT v; PropVariantInit (&v);
+            if (SUCCEEDED (ps->GetValue (kName, &v)) && v.vt == VT_LPWSTR)
+            {
+                const juce::String n (v.pwszVal);
+                if (! isVirtualOutput (n)) names.addIfNotAlreadyThere (n);
+            }
+            PropVariantClear (&v); ps->Release();
+        }
+        d->Release();
+    }
+    if (all) all->Release();
+    en->Release();
+    names.sort (true);
+    return names;
+}
 } // namespace
 
 class EmberlineDriver final : public IASIO
@@ -173,6 +224,7 @@ public:
         if (running.load()) return ASE_OK;
         running.store (true);
         samplePos = 0; switches = 0;
+        receiveMs = readReceiveMs();                            // the settings window may have changed it
         clock = std::thread ([this] { clockLoop(); });
         return ASE_OK;
     }
@@ -270,7 +322,14 @@ public:
         bufs.clear(); cb = nullptr; bufSize = 0;
         return ASE_OK;
     }
-    ASIOError controlPanel() override { return ASE_NotPresent; }
+    // [panel] the settings window: its own thread and message loop, so the host's UI never waits on it
+    ASIOError controlPanel() override
+    {
+        if (HWND w = panelWnd.load()) { ShowWindow (w, SW_SHOWNORMAL); SetForegroundWindow (w); return ASE_OK; }
+        if (panelThread.joinable()) panelThread.join();
+        try { panelThread = std::thread ([this] { panelLoop(); }); } catch (...) { return ASE_HWMalfunction; }
+        return ASE_OK;
+    }
     ASIOError future (long selector, void*) override
     {
         if (selector == kAsioCanTimeInfo || selector == kAsioCanTimeCode) return selector == kAsioCanTimeInfo ? ASE_SUCCESS : ASE_NotPresent;
@@ -302,11 +361,210 @@ private:
     LARGE_INTEGER qpf {}, qpc0 {};
     long long tgt0Ns = 0;
     bool usingMmcss = false;
+    std::thread panelThread;
+    std::atomic<HWND> panelWnd { nullptr };
+    HWND pBuf = nullptr, pCush = nullptr, pClock = nullptr, pStatus = nullptr, pNote = nullptr;
+    HFONT pFont = nullptr, pBold = nullptr;
+    long long pLastSwitches = 0; double pLastT = 0.0;
+    static constexpr int kBufSizes[] = { 64, 128, 256, 512, 1024 };
+    static constexpr int kCushions[] = { 5, 10, 15, 20, 30, 40 };
+
+    enum { idBuf = 101, idCush, idClock, idStatus, idApply, idClose, idNote, idTimer = 1 };
+
+    static LRESULT CALLBACK panelProc (HWND h, UINT m, WPARAM wp, LPARAM lp)
+    {
+        if (m == WM_NCCREATE) SetWindowLongPtrW (h, GWLP_USERDATA, (LONG_PTR) ((CREATESTRUCTW*) lp)->lpCreateParams);
+        auto* self = (EmberlineDriver*) GetWindowLongPtrW (h, GWLP_USERDATA);
+        if (self != nullptr)
+        {
+            switch (m)
+            {
+                case WM_CREATE: self->panelBuild (h); return 0;
+                case WM_TIMER: self->panelStatus(); return 0;
+                case WM_COMMAND:
+                    if (LOWORD (wp) == idApply) { self->panelApply(); return 0; }
+                    if (LOWORD (wp) == idClose || LOWORD (wp) == IDCANCEL) { DestroyWindow (h); return 0; }
+                    break;
+                case WM_CTLCOLORSTATIC: SetBkMode ((HDC) wp, TRANSPARENT); return (LRESULT) GetSysColorBrush (COLOR_WINDOW);
+                case WM_CLOSE: DestroyWindow (h); return 0;
+                case WM_DESTROY: KillTimer (h, idTimer); self->panelWnd.store (nullptr); PostQuitMessage (0); return 0;
+                default: break;
+            }
+        }
+        if (m == WM_DESTROY) PostQuitMessage (0);                                 // cut loose from a deleted driver
+        return DefWindowProcW (h, m, wp, lp);
+    }
+
+    void panelLoop()
+    {
+        const bool com = SUCCEEDED (CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED));
+        static const wchar_t* cls = L"EmberlineDriverSettings";
+        WNDCLASSEXW wc { sizeof wc };
+        wc.lpfnWndProc = panelProc; wc.hInstance = g_module; wc.lpszClassName = cls;
+        wc.hCursor = LoadCursor (nullptr, IDC_ARROW); wc.hbrBackground = GetSysColorBrush (COLOR_WINDOW);
+        RegisterClassExW (&wc);                                                   // fails harmlessly when registered
+        RECT r { 0, 0, 520, 470 };
+        AdjustWindowRectEx (&r, WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, WS_EX_DLGMODALFRAME);
+        HWND h = CreateWindowExW (WS_EX_DLGMODALFRAME, cls, L"EMBERLINE settings", WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, g_module, this);
+        // after this point the loop must not touch the driver object: the host may delete it during a reset request
+        HFONT f1 = pFont, f2 = pBold; pFont = nullptr; pBold = nullptr;
+        if (h != nullptr)
+        {
+            panelWnd.store (h);
+            ShowWindow (h, SW_SHOWNORMAL); SetForegroundWindow (h);
+            MSG msg;
+            while (GetMessageW (&msg, nullptr, 0, 0) > 0)
+                if (! IsDialogMessageW (h, &msg)) { TranslateMessage (&msg); DispatchMessageW (&msg); }
+        }
+        if (f1) DeleteObject (f1);
+        if (f2) DeleteObject (f2);
+        if (com) CoUninitialize();
+    }
+
+    HWND panelCtl (HWND p, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int hgt, int id, HFONT f)
+    {
+        HWND c = CreateWindowExW (0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, hgt, p, (HMENU) (INT_PTR) id, g_module, nullptr);
+        SendMessageW (c, WM_SETFONT, (WPARAM) f, TRUE);
+        return c;
+    }
+
+    void panelBuild (HWND h)
+    {
+        pFont = CreateFontW (-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        pBold = CreateFontW (-15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        HFONT mono = pFont;
+        const int lx = 20, cx = 200, cw = 300;
+        panelCtl (h, L"STATIC", L"The SP-16's network audio (EMBERLINE) as 40 inputs.", 0, lx, 14, 480, 20, -1, pFont);
+
+        panelCtl (h, L"STATIC", L"Buffer size", 0, lx, 52, 170, 20, -1, pBold);
+        pBuf = panelCtl (h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, cx, 48, cw, 200, idBuf, pFont);
+        const int bufNow = (int) readDword ("BufferSize", 128);
+        for (int i = 0; i < 5; ++i)
+        {
+            const juce::String t = juce::String (kBufSizes[i]) + " samples (" + juce::String (kBufSizes[i] * 1000.0 / rate, 1) + " ms)";
+            SendMessageW (pBuf, CB_ADDSTRING, 0, (LPARAM) t.toWideCharPointer());
+            if (kBufSizes[i] == bufNow) SendMessageW (pBuf, CB_SETCURSEL, i, 0);
+        }
+        if (SendMessageW (pBuf, CB_GETCURSEL, 0, 0) < 0) SendMessageW (pBuf, CB_SETCURSEL, 1, 0);
+
+        panelCtl (h, L"STATIC", L"Network cushion", 0, lx, 90, 170, 20, -1, pBold);
+        pCush = panelCtl (h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, cx, 86, cw, 200, idCush, pFont);
+        const int cushNow = (int) std::lround (readReceiveMs());
+        for (int i = 0; i < 6; ++i)
+        {
+            const juce::String t = juce::String (kCushions[i]) + " ms" + (kCushions[i] == 10 ? "  (recommended)" : "");
+            SendMessageW (pCush, CB_ADDSTRING, 0, (LPARAM) t.toWideCharPointer());
+            if (kCushions[i] == cushNow) SendMessageW (pCush, CB_SETCURSEL, i, 0);
+        }
+        if (SendMessageW (pCush, CB_GETCURSEL, 0, 0) < 0) SendMessageW (pCush, CB_SETCURSEL, 1, 0);
+        panelCtl (h, L"STATIC", L"More rides out network hiccups; less is quicker. Raise it if you hear gaps.", 0, cx, 114, cw, 36, -1, pFont);
+
+        panelCtl (h, L"STATIC", L"Clock", 0, lx, 160, 170, 20, -1, pBold);
+        pClock = panelCtl (h, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, cx, 156, cw, 240, idClock, pFont);
+        SendMessageW (pClock, CB_ADDSTRING, 0, (LPARAM) L"Automatic (the default output)");
+        const juce::String want = readString ("ClockDevice");
+        int sel = 0;
+        const auto outs = realOutputs();
+        for (int i = 0; i < outs.size(); ++i)
+        {
+            SendMessageW (pClock, CB_ADDSTRING, 0, (LPARAM) outs[i].toWideCharPointer());
+            if (want.isNotEmpty() && sel == 0 && outs[i].containsIgnoreCase (want)) sel = i + 1;
+        }
+        SendMessageW (pClock, CB_SETCURSEL, sel, 0);
+        panelCtl (h, L"STATIC", L"An output this app is not also using through ASIO (e.g. the motherboard's), so its pace is exact.", 0, cx, 184, cw, 36, -1, pFont);
+
+        panelCtl (h, L"STATIC", L"Now", 0, lx, 232, 170, 20, -1, pBold);
+        pStatus = panelCtl (h, L"EDIT", L"", ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_BORDER, lx, 256, 480, 150, idStatus, mono);
+
+        pNote = panelCtl (h, L"STATIC", L"", 0, lx, 424, 280, 36, idNote, pFont);
+        panelCtl (h, L"BUTTON", L"Apply", BS_DEFPUSHBUTTON | WS_TABSTOP, 310, 424, 90, 30, idApply, pFont);
+        panelCtl (h, L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, 410, 424, 90, 30, idClose, pFont);
+        pLastSwitches = switches; pLastT = juce::Time::getMillisecondCounterHiRes();
+        panelStatus();
+        SetTimer (h, idTimer, 500, nullptr);
+    }
+
+    void panelStatus()
+    {
+        if (pStatus == nullptr) return;
+        juce::String t;
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        const long long sw = switches;
+        const double perSec = now > pLastT + 100.0 ? (double) (sw - pLastSwitches) * 1000.0 / (now - pLastT) : 0.0;
+        pLastSwitches = sw; pLastT = now;
+        juce::String clock (clockInfo);
+        if (clock.contains ("chosen ")) clock = clock.fromFirstOccurrenceOf ("chosen ", false, false);
+        if (! running.load()) t << "Not running (the host has not started the driver).\r\n";
+        else
+        {
+            t << "Clock: " << clock.upToFirstOccurrenceOf (", buffer", false, false) << "\r\n";
+            t << "Pace " << juce::String (rx != nullptr ? rx->devRateNow.load() : 0.0, 0) << " Hz, "
+              << juce::String (perSec, 0) << " buffers/s of " << juce::String (rate / juce::jmax (1L, bufSize), 0)
+              << ", work " << juce::String (hostCalls.load() > 0 ? fillUsSum.load() / 1000.0 / hostCalls.load() : 0.0, 2)
+              << " ms of " << juce::String (bufSize * 1000.0 / rate, 2) << " per buffer\r\n";
+        }
+        if (rx != nullptr)
+        {
+            bool any = false;
+            for (auto& s : rx->streams())
+            {
+                if (! s->alive()) continue;
+                if (! any) { t << "\r\n"; any = true; }
+                t << s->name.paddedRight (' ', 13) << " cushion " << juce::String (s->fillMs.load(), 1).paddedLeft (' ', 5) << " ms   gaps "
+                  << s->underruns.load() << "   lost " << s->lost.load();
+                if (s->leader == nullptr && s->groupLag.load() > 0) t << "   (last stream " << juce::String (s->groupLag.load() * 1000.0 / s->inRate, 1) << " ms behind)";
+                t << "\r\n";
+            }
+            if (! any) t << "\r\nNo SP-16 audio. On the SP-16: UTILITY > NETWORK AUDIO, SEND TO this computer.\r\n";
+        }
+        // keep the scroll position while it updates
+        const int first = (int) SendMessageW (pStatus, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SetWindowTextW (pStatus, t.toWideCharPointer());
+        SendMessageW (pStatus, EM_LINESCROLL, 0, first);
+    }
+
+    void panelApply()
+    {
+        const int b = (int) SendMessageW (pBuf, CB_GETCURSEL, 0, 0), c = (int) SendMessageW (pCush, CB_GETCURSEL, 0, 0);
+        const int k = (int) SendMessageW (pClock, CB_GETCURSEL, 0, 0);
+        bool ok = true;
+        if (b >= 0) ok = writeDword ("BufferSize", (DWORD) kBufSizes[b]) && ok;
+        if (c >= 0) ok = writeDword ("ReceiveMs", (DWORD) kCushions[c]) && ok;
+        juce::String dev;
+        if (k > 0)
+        {
+            const int len = (int) SendMessageW (pClock, CB_GETLBTEXTLEN, k, 0);
+            std::vector<wchar_t> buf ((size_t) juce::jmax (1, len + 1), 0);
+            SendMessageW (pClock, CB_GETLBTEXT, k, (LPARAM) buf.data());
+            dev = juce::String (buf.data());
+        }
+        ok = writeString ("ClockDevice", dev) && ok;
+        // ask the host to restart the driver with them (ASIO kAsioResetRequest). The note is written first and nothing
+        // of this object is used after the request: a host may delete the driver before the call returns
+        ASIOCallbacks* const c = cb;
+        const bool canReset = ok && c != nullptr && c->asioMessage != nullptr && c->asioMessage (kAsioSelectorSupported, kAsioResetRequest, nullptr, nullptr) == 1;
+        SetWindowTextW (pNote, ! ok ? L"Could not save the settings."
+                               : canReset ? L"Saved. The app is restarting the driver."
+                                          : L"Saved. Restart the driver in your app (or reopen the app).");
+        if (canReset) c->asioMessage (kAsioResetRequest, 0, nullptr, nullptr);
+    }
     ASIOTime asioTime {};
 
     void setError (const char* e) { lstrcpynA (error, e, 124); }
     void shutdown()
     {
+        if (panelThread.joinable() && panelThread.get_id() == std::this_thread::get_id())
+        {   // the host deleted the driver from inside the reset request sent by the settings window (on its thread):
+            // cut the window loose from this object and let the thread end on its own
+            if (HWND w = panelWnd.exchange (nullptr)) { SetWindowLongPtrW (w, GWLP_USERDATA, 0); DestroyWindow (w); }
+            panelThread.detach();
+        }
+        else
+        {
+            if (HWND w = panelWnd.load()) PostMessageW (w, WM_CLOSE, 0, 0);
+            if (panelThread.joinable()) panelThread.join();
+        }
         stop();
         layoutRun.store (false);
         if (layoutThread.joinable()) layoutThread.join();
