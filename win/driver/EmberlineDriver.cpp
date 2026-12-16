@@ -340,7 +340,7 @@ private:
                      << " | measured " << juce::String (rx->devRateNow.load(), 1) << " burst " << juce::String (rx->devBurstMs.load(), 1) << " ms";
                 for (auto& s : rx->streams())
                     if (s->alive())
-                        line << " | " << s->name << " fill " << juce::String (s->fillMs.load(), 1) << " ppm " << juce::String (s->ratioPpm.load(), 0)
+                        line << " | " << s->name << (s->leader == nullptr ? " lead lag " + juce::String (s->groupLag.load() * 1000.0 / s->inRate, 1) : juce::String()) << " fill " << juce::String (s->fillMs.load(), 1) << " ppm " << juce::String (s->ratioPpm.load(), 0)
                              << " gaps " << s->underruns.load() << " resync " << s->resyncs.load() << " lost " << s->lost.load();
                 log.appendText (line + "\n");
             }

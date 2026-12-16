@@ -129,6 +129,11 @@ public:
     std::atomic<juce::int64> blockPos { 0 };  // readPos at the start of this audio block (followers align to it)
     std::atomic<double> adjShared { 0.0 };    // this stream's steering (leaders publish it)
     std::atomic<bool> live { false };         // playing (not filling)
+    // [group fill] leaders only: how far the latest-arriving follower's data trails this stream's (frames, peak-held).
+    // EMBER16 sends the master after the tracks, so a leader steered on its own fill left the master short and it ran
+    // dry (pops on the master only). The leader keeps its target on top of this, so the LAST stream has the target.
+    std::atomic<int> groupLag { 0 };
+    juce::int64 written() const { return writePos.load(); }   // sender sample index after the last frame received
 
     // network thread
     void push (const PacketInfo& p)
@@ -206,6 +211,7 @@ public:
         // frames of input to keep buffered: the chosen latency, never under two device blocks + a packet
         const double target = juce::jmax (targetMs * 0.001 * inRate, 2.0 * n * inRate / outRate + 48.0);
         int ready = fifo->getNumReady();
+        const int lag = leader == nullptr ? groupLag.load() : 0;            // [group fill]
         Stream* const lead = leader != nullptr && leader->live.load() ? leader : nullptr;
         if (! running && lead == nullptr && leader != nullptr && leader->alive()) { recSilence (n, outRate); return; }   // wait for the leader
         if (! running)
@@ -218,21 +224,21 @@ public:
             }
             else
             {   // (re)start once the buffer holds the target, skipping what piled up before (audio starts at the target)
-                if (ready < (int) target) { recSilence (n, outRate); return; }
-                skip (ready - (int) target); ready = (int) target;
+                if (ready - lag < (int) target) { recSilence (n, outRate); return; }
+                skip (ready - lag - (int) target); ready = (int) target + lag;
                 rpos = writePos.load() - ready;
             }
             running = true; integ = 0.0; smooth = -1.0; for (auto& i : interp) i.reset();
             live.store (true);
         }
-        else if (lead == nullptr && ready > (int) (3.0 * target) + 4096)
+        else if (lead == nullptr && ready - lag > (int) (3.0 * target) + 4096)
         {   // far too much (the computer stalled, or the latency was lowered): back to the target at once
-            skip (ready - (int) target); ready = (int) target; integ = 0.0; smooth = -1.0; resyncs.fetch_add (1);
+            skip (ready - lag - (int) target); ready = (int) target + lag; integ = 0.0; smooth = -1.0; resyncs.fetch_add (1);
         }
         // the ratio: nominal (in / out rate) steered by the fill error (P + slow I), within +-0.5 %
         // the fill, smoothed over ~0.5 s: packets arrive in bursts, the steering follows the trend only
         const double k = 1.0 - std::exp (-(double) n / (0.5 * outRate));
-        smooth = smooth < 0.0 ? (double) ready : smooth + k * ((double) ready - smooth);
+        smooth = smooth < 0.0 ? (double) (ready - lag) : smooth + k * ((double) (ready - lag) - smooth);
         const double err = (smooth - target) / juce::jmax (1.0, target);
         integ = juce::jlimit (-2.0, 2.0, integ + err * n / outRate);
         double adj = juce::jlimit (-0.005, 0.005, 0.004 * err + 0.002 * integ);
@@ -431,6 +437,18 @@ public:
         {   // one block start for every stream: the take's files share a timeline
             for (auto& s : snapshot) s->recNow = want ? s->recPending.load() : nullptr;
             recLocal = want; recActive.store (want);
+        }
+        // [group fill] each leader learns how far its slowest live follower trails it (peak hold, ~1 frame per block decay)
+        for (auto& s : snapshot)
+        {
+            if (s->leader != nullptr) continue;
+            juce::int64 worst = 0;
+            const juce::int64 mine = s->written();
+            for (auto& f : snapshot)
+                if (f->leader == s.get() && f->enabled.load() && f->alive()) worst = juce::jmax (worst, mine - f->written());
+            const int now = (int) juce::jlimit ((juce::int64) 0, (juce::int64) (s->inRate / 5), worst);
+            const int held = s->groupLag.load();
+            s->groupLag.store (now >= held ? now : juce::jmax (now, held - 1));
         }
         for (auto& s : snapshot) s->pull (out, nOutCh, n, outRate, targetMs);
     }
