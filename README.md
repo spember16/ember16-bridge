@@ -17,6 +17,10 @@ bursts, which this version doesn't handle (crackles, drifting delay). A fix is i
 
 On Mac, the Bridge plus the free BlackHole (16 or 64 ch) covers all tracks.
 
+**DriftOS:** EMBER16 and hdslave's [DriftOS](https://github.com/hdslave/DriftOS) work side by side. Receiving DriftOS's
+network audio ([SPante](https://github.com/hdslave/SPante), the format hdslave's DriftNet uses) is coming to the
+EMBERLINE Bridge.
+
 - VBAN on UDP 6980, or AES67-style RTP (L24) found through SAP announcements (multicast groups joined by themselves).
 - Streams: `SP16-OUTS` (MAIN L R + OUT 3-8) or `SP16-MASTER` + `SP16-T01-04` .. `SP16-T13-16` (four stereo tracks each).
 - Low, steady latency: a small jitter buffer (default 10 ms, at least two device blocks) and continuous resampling that
