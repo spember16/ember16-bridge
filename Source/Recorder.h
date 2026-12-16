@@ -13,10 +13,18 @@ namespace bridge
 inline juce::String pairName (const juce::String& stream, int p)
 {
     if (stream == "SP16-MASTER") return "Master";
+    if (stream == "SP16-BUSES") return p == 0 ? juce::String ("FX Return") : p == 1 ? juce::String ("Phones") : juce::String ("Input");
     if (stream == "SP16-OUTS") return p == 0 ? juce::String ("Main") : "Out " + juce::String (2 * p + 1) + "-" + juce::String (2 * p + 2);
     if (stream.startsWith ("SP16-T") && stream.length() >= 8)
     {
         const int first = stream.substring (6, 8).getIntValue();
+        if (first > 0) return "Track " + juce::String (first + p).paddedLeft ('0', 2);
+    }
+    // [spante] DriftOS: DRIFTOS-T09-16 pad 2 -> "Track 11" (mono), DRIFTOS-T09-12 pair 2 -> "Track 11" (stereo), DRIFTOS-MIXES -> "Master" / "FX Return" / "Phones"
+    if (stream == "DRIFTOS-MIXES") return p == 0 ? juce::String ("Master") : p == 1 ? juce::String ("FX Return") : p == 2 ? juce::String ("Phones") : juce::String ("Input");
+    if (stream.startsWith ("DRIFTOS-T") && stream.length() >= 11)
+    {
+        const int first = stream.substring (9, 11).getIntValue();
         if (first > 0) return "Track " + juce::String (first + p).paddedLeft ('0', 2);
     }
     return stream + " " + juce::String (p + 1);
@@ -28,13 +36,14 @@ public:
     struct Sink final : Stream::RecSink
     {
         std::vector<std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter>> pairs;
+        std::vector<std::pair<int, int>> chans;              // per file: the stream's channels (L, R; mono: L == R)
         std::atomic<int> dropped { 0 };
         void write (const float* const* ch, int numCh, int n) override
         {
             for (size_t p = 0; p < pairs.size(); ++p)
             {
                 if (pairs[p] == nullptr) continue;
-                const int l = (int) p * 2, r = juce::jmin (numCh - 1, l + 1);
+                const int l = juce::jmin (numCh - 1, chans[p].first), r = juce::jmin (numCh - 1, chans[p].second);
                 const float* two[2] = { ch[l], ch[r] };
                 if (! pairs[p]->write (two, n)) dropped.fetch_add (1);
             }
@@ -64,7 +73,8 @@ public:
         juce::WavAudioFormat wav;
         for (int p = 0; p < s.pairs(); ++p)
         {
-            const int ch = 2 * p + 1 < s.channels ? 2 : 1;
+            const int ch = s.chL (p) != s.chR (p) ? 2 : 1;          // a stereo pair, or a mono track / lone channel
+            sink->chans.push_back ({ s.chL (p), s.chR (p) });
             auto file = folder.getChildFile (pairName (s.name, p) + ".wav");
             for (int k = 2; file.exists(); ++k) file = folder.getChildFile (pairName (s.name, p) + " (" + juce::String (k) + ").wav");
             std::unique_ptr<juce::OutputStream> out = std::make_unique<juce::FileOutputStream> (file);

@@ -14,7 +14,8 @@ VB-Cable is stereo only. A multichannel option for the Bridge on Windows is plan
 BlackHole (16 or 64 ch) covers all tracks.
 
 - VBAN on UDP 6980, or AES67-style RTP (L24) found through SAP announcements (multicast groups joined by themselves).
-- Streams: `SP16-OUTS` (MAIN L R + OUT 3-8) or `SP16-MASTER` + `SP16-T01-04` .. `SP16-T13-16` (four stereo tracks each).
+- Streams: `SP16-OUTS` (MAIN L R + OUT 3-8) or `SP16-MASTER` + `SP16-T01-04` .. `SP16-T13-16` (four stereo tracks each),
+  plus `SP16-BUSES` from newer EMBER16 builds (FX return, headphone mix, dry input: outputs 35-40, off until routed).
 - Low, steady latency: a small jitter buffer (default 10 ms, at least two device blocks) and continuous resampling that
   follows the SP-16's clock (drift absorbed without clicks), 44.1 kHz in, any device rate out.
 - One clock per SP-16: every stream from the same unit follows the first one's timing and stays sample-aligned
@@ -32,6 +33,24 @@ BlackHole (16 or 64 ch) covers all tracks.
 Build (JUCE 9, CMake): `cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/app`
 (`-DJUCE_DIR=<path>` if JUCE is not at ~/code/juce-9). Tests: `tests/bridge_test.sh`. A fake SP-16 for trying it
 (`tests/vban_send.h` is a copy of EMBER16's sender): `tests/fake_sp16.sh`, then `build/test/fake/fake_sp16 [seconds] [tracks 0/1] [host]`.
+
+## DriftOS (SPante)
+
+The Bridge also receives a TORAIZ SP-16 running [DriftOS](https://github.com/hdslave/DriftOS) by hdslave, over his
+[SPante](https://github.com/hdslave/SPante) network audio (the protocol his [DriftNet](https://github.com/hdslave/DriftNet)
+uses). On the unit: UTILITY > AUDIO > NETWORK AUDIO = AUTO. In the Bridge, pick **DriftOS <address>** at the top right:
+that asks the unit to send (it streams to one computer at a time; quit DriftNet on this computer first, it uses the
+same ports). With Stereo Tracks on the unit (DriftOS's 40-channel layout) you get the 16 tracks in stereo (track n on
+outputs 2n+1 - 2n+2 like EMBERLINE), the master (outputs 1-2), and the FX return, headphone mix and the unit's dry input
+(off until you route them). A DriftOS without it sends 16 mono tracks and the master / FX return / headphone mix: the
+Bridge takes whichever arrives. 48 kHz, 24-bit; REC writes one file per track (mono files for mono tracks). Not yet
+tested against a real DriftOS unit.
+
+- Control: UDP 52167 (SPANTE1 SP16 / SELECT / OFFER / BUSY / BUSES / STEREO / PLAY / STOP). Audio: RTP L24/48000,
+  1 ms packets, all flows on one RTP timeline (kept sample-aligned here). Stereo layout (PT 97): tracks 1-4 on UDP 5004,
+  5-8 on 5006, 9-12 on 5010, 13-16 on 5012, the mixes + input on 5008. Mono layout (PT 96): tracks 1-8 on 5004, 9-16
+  on 5006, the mixes on 5008.
+- Thanks to hdslave for SPante and DriftNet (Apache-2.0 / MIT): the Bridge follows his protocol notes and code.
 
 VBAN: VB-Audio's protocol, public and free to implement (spec revision 13). Licence: AGPL-3.0, as EMBER16.
 Fonts: Barlow and Barlow Condensed (The Barlow Project Authors), SIL Open Font License 1.1, see `Resources/fonts/OFL.txt`.
