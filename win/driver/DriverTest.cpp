@@ -95,9 +95,9 @@ int wmain (int argc, wchar_t** argv)
     LARGE_INTEGER t0, t1; QueryPerformanceCounter (&t0);
     check (a->start() == ASE_OK, "start");
     Sleep ((DWORD) secs * 1000);
-    QueryPerformanceCounter (&t1);
-    const long long callsAtStop = g_calls;
     check (a->stop() == ASE_OK, "stop");
+    QueryPerformanceCounter (&t1);
+    const long long callsAtStop = g_calls;                                 // counted once stop() has returned
     Sleep (100);
     check (g_calls == callsAtStop, "no callback after stop() returned");
     const double el = (double) (t1.QuadPart - t0.QuadPart) / (double) g_f.QuadPart;

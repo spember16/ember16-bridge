@@ -286,12 +286,26 @@ private:
     // deadline is computed from the start, not from the last wake-up)
     void clockLoop()
     {
+        // Windows 11 throttles timers of processes it deems in the background (an occluded or minimised host window,
+        // a console): ask for full speed and honoured timer resolution, as pro audio apps do (measured on WORK-STUDIO:
+        // without it the clock woke up to 12 ms late, 41.5 kHz instead of 48)
+        {
+            THREAD_POWER_THROTTLING_STATE t {};
+            t.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION; t.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED; t.StateMask = 0;
+            SetThreadInformation (GetCurrentThread(), ThreadPowerThrottling, &t, sizeof t);
+            PROCESS_POWER_THROTTLING_STATE p {};
+            p.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+            p.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | 0x4 /* PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION */;
+            p.StateMask = 0;
+            SetProcessInformation (GetCurrentProcess(), ProcessPowerThrottling, &p, sizeof p);
+        }
+        timeBeginPeriod (1);
         DWORD task = 0;
         HANDLE mm = AvSetMmThreadCharacteristicsA ("Pro Audio", &task);
         if (mm != nullptr) AvSetMmThreadPriority (mm, AVRT_PRIORITY_CRITICAL);
+        else SetThreadPriority (GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         HANDLE timer = CreateWaitableTimerExW (nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-        const bool hiRes = timer != nullptr;
-        if (! hiRes) { timeBeginPeriod (1); timer = CreateWaitableTimerW (nullptr, FALSE, nullptr); }
+        if (timer == nullptr) timer = CreateWaitableTimerW (nullptr, FALSE, nullptr);
         LARGE_INTEGER f, q0; QueryPerformanceFrequency (&f); QueryPerformanceCounter (&q0);
         const long long tgt0Ns = (long long) timeGetTime() * 1000000LL;     // ASIO system time: timeGetTime() based, ns
         const double periodTicks = (double) bufSize / rate * (double) f.QuadPart;
@@ -343,7 +357,7 @@ private:
             samplePos += bufSize; ++switches; ++k;
         }
         if (timer != nullptr) CloseHandle (timer);
-        if (! hiRes) timeEndPeriod (1);
+        timeEndPeriod (1);
         if (mm != nullptr) AvRevertMmThreadCharacteristics (mm);
     }
 

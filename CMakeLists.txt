@@ -36,7 +36,7 @@ endif()
 if(WIN32 AND ASIO_SDK_DIR AND EXISTS "${ASIO_SDK_DIR}/common/iasiodrv.h")
     add_library(EmberlineDriver SHARED win/driver/EmberlineDriver.cpp win/driver/Emberline.def)
     target_include_directories(EmberlineDriver PRIVATE win/driver "${ASIO_SDK_DIR}/common")
-    target_compile_definitions(EmberlineDriver PRIVATE NOMINMAX JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
+    target_compile_definitions(EmberlineDriver PRIVATE NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00 JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1
         JUCE_STANDALONE_APPLICATION=0 JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 JUCE_DISPLAY_SPLASH_SCREEN=0
         JUCE_MODULE_AVAILABLE_juce_core=1 JUCE_MODULE_AVAILABLE_juce_audio_basics=1)
     target_compile_features(EmberlineDriver PRIVATE cxx_std_17)
