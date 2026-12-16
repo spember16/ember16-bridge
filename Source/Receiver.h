@@ -7,6 +7,7 @@
 // Packet format: VBAN spec revision 13 (28-byte header, PCM AUDIO). Licence: AGPL-3.0, as EMBER16.
 #pragma once
 #include <JuceHeader.h>
+#include <functional>
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -389,9 +390,28 @@ public:
     void requestRecord (bool on) { recRequest.store (on); }
     bool recording() const { return recActive.load(); }
 
+    // [devclock] the device's REAL pace, measured against the computer clock: virtual devices (VB-Matrix's VASIO,
+    // loopbacks) can run off their stated rate or hand over audio in uneven bursts. The playout uses the measured rate
+    // (steering then only trims the rest) and keeps at least the measured burst in reserve, so neither overfills nor
+    // runs dry. Tests set testClock (seconds) to drive simulated time.
+    std::function<double()> testClock;
+    std::atomic<double> devRateNow { 0.0 }, devBurstMs { 0.0 }, devMaxGapMs { 0.0 }, devCallbacksPerSec { 0.0 };
+    std::atomic<int> devBlock { 0 };
+
+    // [devclock] audio thread (and tests): the rate to play out at (the device's measured pace) and the latency target
+    // raised to cover the device's bursts
+    double playoutRate (int n, double outRate, double& targetMs)
+    {
+        const double effRate = deviceClock (n, outRate);
+        const double burstMs = devBurstMs.load (std::memory_order_relaxed);
+        if (burstMs > 0.0) targetMs = juce::jmax (targetMs, burstMs + 1000.0 * n / effRate + 2.0);
+        return effRate;
+    }
+
     // audio thread: every enabled stream into the device buffers (cleared by the caller)
     void render (float* const* out, int nOutCh, int n, double outRate, double targetMs)
     {
+        outRate = playoutRate (n, outRate, targetMs);
         {   // a new stream list is taken only when it changed (and the lock is free): no allocation per block
             std::unique_lock<std::mutex> g (lock, std::try_to_lock);
             if (g.owns_lock() && snapVersion != version)
@@ -482,6 +502,40 @@ private:
             }
         }
         s->pushRtp (ts, p + off, (n - off) / (3 * s->channels));
+    }
+    // [devclock] audio thread state
+    double dcNominal = 0.0, dcT0 = -1.0, dcFrames = 0.0, dcRate = 0.0, dcLast = -1.0, dcBurst = 0.0;
+    double dcCbT0 = -1.0, dcMaxGap = 0.0; int dcCb = 0;
+    static constexpr int kDcPts = 8192;                                   // callbacks per window kept (4 s at 2 kHz)
+    double dcT[kDcPts] {}, dcF[kDcPts] {}; int dcN = 0;
+    double deviceClock (int n, double nominal)
+    {
+        const double now = testClock ? testClock() : juce::Time::getMillisecondCounterHiRes() * 0.001;
+        if (dcT0 < 0.0 || std::abs (nominal - dcNominal) > 0.5 || (dcLast >= 0.0 && now - dcLast > 1.0))
+        {   // new device / rate, or the audio stopped for a while: measure again from here
+            dcNominal = nominal; dcT0 = now; dcFrames = 0.0; dcRate = nominal; dcN = 0; dcBurst = 0.0;
+            dcCbT0 = now; dcMaxGap = 0.0; dcCb = 0; dcLast = now;
+            devRateNow.store (nominal); devBurstMs.store (0.0); devBlock.store (n);
+            return nominal;
+        }
+        dcMaxGap = juce::jmax (dcMaxGap, now - dcLast); dcLast = now; ++dcCb;
+        // each callback: when it came and how many frames had been taken before it (this one is due now)
+        const double el = now - dcT0;
+        if (dcN < kDcPts) { dcT[dcN] = el; dcF[dcN] = dcFrames; ++dcN; }
+        dcFrames += n;
+        if (el >= 4.0)
+        {   // a 4 s window: its average pace (blended); its burst = peak-to-peak of (frames taken - window pace x time),
+            // the larger of this and half the last window's
+            const double r = dcFrames / el;
+            if (r > nominal * 0.85 && r < nominal * 1.15) dcRate = dcRate == nominal ? r : 0.7 * dcRate + 0.3 * r;
+            double lo = 0.0, hi = 0.0;
+            for (int i = 0; i < dcN; ++i) { const double a = dcF[i] + n - dcT[i] * r; lo = i ? juce::jmin (lo, a) : a; hi = i ? juce::jmax (hi, a) : a; }
+            dcBurst = juce::jmax (hi - lo, 0.5 * dcBurst);
+            devRateNow.store (dcRate); devBurstMs.store (1000.0 * dcBurst / dcRate);
+            devMaxGapMs.store (1000.0 * dcMaxGap); devCallbacksPerSec.store (dcCb / (now - dcCbT0)); devBlock.store (n);
+            dcT0 = now; dcFrames = 0.0; dcN = 0; dcCbT0 = now; dcMaxGap = 0.0; dcCb = 0;
+        }
+        return dcRate;
     }
     Listener rtp, sap;
     int udpPort;

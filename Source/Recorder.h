@@ -13,6 +13,7 @@ namespace bridge
 inline juce::String pairName (const juce::String& stream, int p)
 {
     if (stream == "SP16-MASTER") return "Master";
+    if (stream == "SP16-BUSES") return p == 0 ? juce::String ("FX Return") : p == 1 ? juce::String ("Phones") : juce::String ("Input");
     if (stream == "SP16-OUTS") return p == 0 ? juce::String ("Main") : "Out " + juce::String (2 * p + 1) + "-" + juce::String (2 * p + 2);
     if (stream.startsWith ("SP16-T") && stream.length() >= 8)
     {

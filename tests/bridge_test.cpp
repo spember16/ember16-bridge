@@ -64,6 +64,50 @@ static void run (double ppm, bool drop, const char* label)
     else check (s.lost.load() > 100, (juce::String (label) + ": lost packets counted and filled with silence").toRawUTF8());
 }
 
+// [devclock] a device that says 48 kHz but really runs at realRate, pulling `block` frames per callback, `burst`
+// callbacks back to back then a pause (1 = steady); 60 s; receive buffer 10 ms. The Bridge measures the real pace and
+// the bursts: no dropouts after the start, the buffer stays put (no resyncs), the tone stays clean.
+static void runDevice (double realRate, int block, int burst, const char* label)
+{
+    bridge::Receiver rx (16990);
+    double simT = 0.0; rx.testClock = [&] { return simT; };
+    bridge::Stream s ("SP16-OUTS", "10.0.0.2", 8, 44100);
+    const double f = 440.0;
+    double phase = 0.0, sendT = 0.0; uint32_t frame = 0;
+    std::vector<float> o ((size_t) block);
+    float* out[8] {}; out[0] = o.data();
+    double worstJump = 0.0, minFill = 1e9, maxFill = 0.0; int underAt20 = -1, resyncAt20 = -1;
+    const int callbacks = (int) (60.0 * realRate / block);
+    for (int b = 0; b < callbacks; ++b)
+    {
+        if (b % burst == 0) simT += (double) block * burst / realRate;  // a burst's worth of time, then its callbacks at once
+        while (sendT <= simT)
+        {
+            auto p = packet (48, 8, frame, phase, 2.0 * juce::MathConstants<double>::pi * f / 44100.0);
+            bridge::PacketInfo pi;
+            if (bridge::parse (p.data(), (int) p.size(), pi)) s.push (pi);
+            ++frame; sendT += 48.0 / 44100.0;
+        }
+        std::fill (o.begin(), o.end(), 0.0f);
+        double target = 10.0;
+        const double rate = std::getenv ("BRIDGE_OLD_PLAYOUT") ? 48000.0 : rx.playoutRate (block, 48000.0, target);
+        s.pull (out, 8, block, rate, target);
+        if (simT > 20.0)
+        {
+            if (underAt20 < 0) { underAt20 = s.underruns.load(); resyncAt20 = s.resyncs.load(); }
+            minFill = std::min (minFill, (double) s.fillMs.load()); maxFill = std::max (maxFill, (double) s.fillMs.load());
+            for (int i = 1; i < block; ++i) worstJump = std::max (worstJump, (double) std::abs (o[(size_t) i] - o[(size_t) i - 1]));
+        }
+    }
+    const double maxStep = 0.5 * 2.0 * juce::MathConstants<double>::pi * f / realRate * 1.05;
+    char b1[260];
+    std::snprintf (b1, sizeof b1, "%s: measured %.0f Hz, burst %.1f ms; after 20 s: %d dropouts, %d resyncs, buffer %.1f-%.1f ms",
+                   label, rx.devRateNow.load(), rx.devBurstMs.load(), s.underruns.load() - underAt20, s.resyncs.load() - resyncAt20, minFill, maxFill);
+    check (std::abs (rx.devRateNow.load() - realRate) < realRate * 0.001 && s.underruns.load() == underAt20 && s.resyncs.load() == resyncAt20
+           && maxFill - minFill < 4.0 + 1.3 * rx.devBurstMs.load(), b1);
+    check (worstJump < maxStep, (juce::String (label) + ": the tone stays clean (no clicks)").toRawUTF8());
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -79,6 +123,9 @@ int main()
         check (! bridge::parse (ok.data(), (int) ok.size(), p), "a packet with a codec: refused");
     }
     run (0.0, false, "same clock");
+    runDevice (46000.0, 128, 1, "device says 48 kHz, really runs 46 kHz");
+    runDevice (48000.0, 128, 8, "device pulls 8 blocks at once (bursts)");
+    runDevice (48000.0, 128, 1, "steady 48 kHz device (unchanged)");
     run (+100.0, false, "SP-16 100 ppm fast");
     run (-100.0, false, "SP-16 100 ppm slow");
     run (+50.0, true, "packet loss");

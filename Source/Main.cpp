@@ -824,6 +824,8 @@ private:
     {
         // first time: the SP-16's own order (master on 1-2, track n on outputs 2n+1 .. 2n+2, the 8 outputs on 1-8)
         if (s.name == "SP16-MASTER" || s.name == "SP16-OUTS") s.outFirst.store (0);
+        // EMBER16's SP16-BUSES (FX return, phones, dry input): after the 16 tracks (outputs 35-40), off until routed
+        else if (s.name == "SP16-BUSES") { s.outFirst.store (34); for (int p = 0; p < 3; ++p) s.pairOut[p].store (-1); }
         else if (s.name.startsWith ("SP16-T") && s.name.substring (6, 8).getIntValue() > 0) s.outFirst.store (2 * s.name.substring (6, 8).getIntValue());
         std::unique_ptr<juce::XmlElement> x (settings.f().getXmlValue ("routing"));
         if (x == nullptr) return;
@@ -958,7 +960,8 @@ private:
         for (auto& s : shown)
         {
             const bool alive = s->alive();
-            if (alive && ! anyAlive) driftPpm = (int) std::lrint (s->ratioPpm.load());
+            if (alive && ! anyAlive)                                       // [devclock] the device's real pace + the steering
+                driftPpm = (int) std::lrint (s->ratioPpm.load() + (rate > 0.0 && rx.devRateNow.load() > 0.0 ? (rx.devRateNow.load() / rate - 1.0) * 1e6 : 0.0));
             anyAlive = anyAlive || alive; lostTotal += s->lost.load(); gapsTotal += s->underruns.load();
             if (s->enabled.load()) ++streamsOn;
         }
@@ -967,6 +970,7 @@ private:
         while (! gapHistory.empty() && now - gapHistory.front().first > 10.0) gapHistory.erase (gapHistory.begin());
         gapsRecent = gapHistory.empty() ? 0 : gapsTotal - gapHistory.front().second;
         refreshSources();
+        diagLog (now);
         // what to tell the user, most important first
         juce::String w;
         if (! rx.listening()) w = "Port " + juce::String (rx.port()) + " is busy: another VBAN app (Voicemeeter, VB-Audio Matrix) is listening on this computer. Close its VBAN input, or use that app instead.";
@@ -977,6 +981,29 @@ private:
         if (w.isNotEmpty()) setNotice (w, false);
         else if (! (noticeInfo && now - lastTakeAt < 20.0)) setNotice ({}, false);
         repaint();
+    }
+
+    // [devclock] every ~2 s a line in <app data>/EMBERLINE Bridge/bridge-diag.log (kept under 1 MB): how the audio device
+    // really behaves (measured rate, bursts, callback gaps) and how the playout copes, for remote troubleshooting
+    double diagAt = 0.0;
+    void diagLog (double now)
+    {
+        if (now - diagAt < 2.0) return;
+        diagAt = now;
+        auto f = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("EMBERLINE Bridge").getChildFile ("bridge-diag.log");
+        if (f.getSize() > 1000000) f.moveFileTo (f.getSiblingFile ("bridge-diag.old.log"));
+        auto* d = devices.getCurrentAudioDevice();
+        juce::String line;
+        line << juce::Time::getCurrentTime().toString (true, true, true, true) << " | " << (d ? devices.getCurrentAudioDeviceType() + " " + d->getName() : juce::String ("no device"))
+             << " | nominal " << rate << " measured " << juce::String (rx.devRateNow.load(), 1)
+             << " | block " << rx.devBlock.load() << " cb/s " << juce::String (rx.devCallbacksPerSec.load(), 1)
+             << " maxgap " << juce::String (rx.devMaxGapMs.load(), 1) << " ms burst " << juce::String (rx.devBurstMs.load(), 1) << " ms"
+             << " | target " << juce::String (targetMs.load(), 1) << " ms";
+        for (auto& s : shown)
+            if (s->alive())
+                line << " | " << s->name << " fill " << juce::String (s->fillMs.load(), 1) << " ppm " << juce::String (s->ratioPpm.load(), 0)
+                     << " gaps " << s->underruns.load() << " resync " << s->resyncs.load() << " lost " << s->lost.load();
+        f.appendText (line + "\n");
     }
 
     // -- audio
