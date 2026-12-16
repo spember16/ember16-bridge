@@ -397,7 +397,7 @@ private:
     static constexpr uint32_t cBg = 0xff121316, cBg2 = 0xff17191d, cSurface = 0xff1c1e23, cRaised = 0xff24272d, cLine = 0xff2e3138,
                               cText = 0xffeeeae3, cMuted = 0xff9a9ea6, cDim = 0xff6b6f77, cAccent = 0xffe8622c, cInk = 0xfff08552,
                               cOk = 0xff8fdcaa, cWarn = 0xfff1c672, cWarnBg = 0xff2a1f14, cRec = 0xffe5484d;
-    static constexpr float kW = 560.0f, kH = 640.0f;
+    static constexpr float kW = 560.0f, kH = 720.0f;
 
     static LRESULT CALLBACK panelProc (HWND h, UINT m, WPARAM wp, LPARAM lp)
     {
@@ -615,6 +615,17 @@ private:
         g.DrawString (t.toWideCharPointer(), -1, &f, r, &sf, &b);
     }
 
+    // SP16-T05-08 -> "Tracks 5-8", SP16-MASTER -> "Master", SP16-BUSES -> "FX / Phones / In" (others as sent)
+    static juce::String streamLabel (const juce::String& n)
+    {
+        if (n == "SP16-MASTER") return "Master";
+        if (n == "SP16-OUTS") return "Outputs 1-8";
+        if (n == "SP16-BUSES") return "FX / Phones / In";
+        if (n.startsWith ("SP16-T") && n.length() == 11)
+            return "Tracks " + juce::String (n.substring (6, 8).getIntValue()) + "-" + juce::String (n.substring (9, 11).getIntValue());
+        return n;
+    }
+
     void panelPaint (HDC dc)
     {
         auto& p = pnl;
@@ -710,8 +721,9 @@ private:
             const double pace = rx != nullptr ? rx->devRateNow.load() : 0.0;
             const double work = hostCalls.load() > 0 ? fillUsSum.load() / 1000.0 / hostCalls.load() : 0.0, budget = bufSize > 0 ? bufSize * 1000.0 / rate : 0.0;
             const double want = bufSize > 0 ? rate / bufSize : 0.0;
-            const juce::String v[3] = { running.load() && pace > 0 ? juce::String (pace, 0) : juce::String ("-"),
-                                        running.load() ? juce::String (p.perSec, 0) : juce::String ("-"),
+            auto thousands = [] (double x) { const int n = (int) std::lround (x); return n >= 1000 ? juce::String (n / 1000) + "," + juce::String (n % 1000).paddedLeft ('0', 3) : juce::String (n); };
+            const juce::String v[3] = { running.load() && pace > 0 ? thousands (pace) : juce::String ("-"),
+                                        running.load() ? juce::String ((int) std::lround (p.perSec)) : juce::String ("-"),
                                         running.load() ? juce::String (work, 2) : juce::String ("-") };
             const juce::String u[3] = { "Hz pace", "buffers/s of " + juce::String (want, 0), "ms work of " + juce::String (budget, 2) };
             const bool good[3] = { pace > 0 && std::abs (pace - rate) < rate * 0.002, want > 0 && std::abs (p.perSec - want) < want * 0.02, budget > 0 && work < budget * 0.5 };
@@ -738,7 +750,7 @@ private:
                 const float ms = st->fillMs.load();
                 const int gaps = st->underruns.load(), lost = st->lost.load();
                 anyGap = anyGap || gaps > 0;
-                text (g, st->name.startsWith ("SP16-") ? st->name.substring (5) : st->name, *fMed, cText, { 24.0f, y, 120.0f, 24.0f });
+                text (g, streamLabel (st->name), *fMed, cText, { 24.0f, y, 128.0f, 24.0f });
                 const Gdiplus::RectF track { 148.0f, y + 9.0f, 210.0f, 6.0f };
                 fillRound (g, track, 3.0f, cRaised);
                 const float f = juce::jlimit (0.0f, 1.0f, ms / 40.0f);
