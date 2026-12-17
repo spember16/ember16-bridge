@@ -6,6 +6,9 @@
 // clicks). A missing packet (frame counter gap) becomes silence of its length; an empty buffer restarts after a refill.
 // Packet format: VBAN spec revision 13 (28-byte header, PCM AUDIO). Licence: AGPL-3.0, as EMBER16.
 #pragma once
+#include "PolyphaseResampler.h"
+#include <limits>
+#include <functional>
 #include <JuceHeader.h>
 #include <functional>
 #include <atomic>
@@ -24,6 +27,10 @@ static const long kSrList[21] = { 6000, 12000, 24000, 48000, 96000, 192000, 3840
 
 struct PacketInfo { char name[17] {}; int rate = 0, samples = 0, channels = 0, type = 0; uint32_t frame = 0; const uint8_t* data = nullptr; };
 // a VBAN PCM audio packet with 16 / 24-bit or float samples, else false
+// [steer] the time the receiver measures packet arrivals and device blocks against (seconds); tests replace it
+inline std::function<double()>& steerClock() { static std::function<double()> f; return f; }
+inline double steerNow() { auto& f = steerClock(); return f ? f() : juce::Time::getMillisecondCounterHiRes() * 0.001; }
+
 inline bool parse (const uint8_t* p, int n, PacketInfo& out)
 {
     if (n < kHeader || p[0] != 'V' || p[1] != 'B' || p[2] != 'A' || p[3] != 'N') return false;
@@ -145,11 +152,24 @@ public:
     // dry (pops on the master only). The leader keeps its target on top of this, so the LAST stream has the target.
     std::atomic<int> groupLag { 0 };
     juce::int64 written() const { return writePos.load(); }   // sender sample index after the last frame received
+    // [steer] the sender's steady schedule, from packet arrival times (network thread): each packet says "sample
+    // writePos existed by now"; e = writePos - inRate * t, averaged over every packet (weighted by its samples, ~1 s
+    // time constant). anchor + inRate * now is then the average buffer level as a smooth line, whatever the network's
+    // bunching or jitter (after SPante's receiver, which steers on the audio in flight rather than the queue alone).
+    std::atomic<double> arrivalAnchor { std::numeric_limits<double>::quiet_NaN() };
+    void noteArrival (int samples)
+    {
+        const double t = steerNow(), e = (double) writePos.load() - (double) inRate * t;
+        if (std::isnan (anchorMean) || std::abs (e - anchorMean) > (double) inRate * 0.5) anchorMean = e;   // first / a jump
+        else anchorMean += (e - anchorMean) * (1.0 - std::exp (-(double) samples / (double) inRate));
+        arrivalAnchor.store (anchorMean);
+    }
 
     // network thread
     void push (const PacketInfo& p)
     {
         if (p.channels != channels || p.rate != inRate) return;
+        if (havePrev && (int32_t) (p.frame - prevFrame) <= 0) { late.fetch_add (1); return; }   // [adaptive] late / duplicate
         if (havePrev && p.frame != prevFrame + 1)
         {
             const uint32_t gap = p.frame - prevFrame - 1;
@@ -174,6 +194,7 @@ public:
         }
         fifo->finishedWrite (p.samples);
         writePos.store ((juce::int64) (p.frame + 1) * p.samples);           // after the samples are in
+        noteArrival (p.samples);                                                // [steer]
         packets.fetch_add (1);
         lastPacketMs.store (juce::Time::getMillisecondCounter());
     }
@@ -192,7 +213,7 @@ public:
         {
             const int32_t d = (int32_t) (ts - nextTs);                      // wraps cleanly
             if (d > 0 && d < 1 << 16) { lost.fetch_add (1); writeSilence (d); rtpPos += d; }   // a missing packet = its silence
-            else if (d < 0) return;                                          // late / duplicate
+            else if (d < 0) { late.fetch_add (1); return; }                  // late / duplicate
             else if (d != 0) { rtpPos = 0; }                                 // a jump: start the count again
         }
         haveTs = true; nextTs = ts + (uint32_t) samples;
@@ -216,6 +237,7 @@ public:
         fifo->finishedWrite (samples);
         rtpPos += samples;
         writePos.store (rtpPos);
+        noteArrival (samples);                                                  // [steer]
         packets.fetch_add (1);
         lastPacketMs.store (juce::Time::getMillisecondCounter());
     }
@@ -245,20 +267,51 @@ public:
                 skip (ready - lag - (int) target); ready = (int) target + lag;
                 rpos = writePos.load() - ready;
             }
-            running = true; integ = 0.0; smooth = -1.0; for (auto& i : interp) i.reset();
+            running = true; smoothA = smoothB = 0.0; steerFresh = true; for (auto& i : interp) i.reset();
             live.store (true);
         }
         else if (lead == nullptr && ready - lag > (int) (3.0 * target) + 4096)
         {   // far too much (the computer stalled, or the latency was lowered): back to the target at once
-            skip (ready - lag - (int) target); ready = (int) target + lag; integ = 0.0; smooth = -1.0; resyncs.fetch_add (1);
+            skip (ready - lag - (int) target); ready = (int) target + lag; steerFresh = true; resyncs.fetch_add (1);
         }
-        // the ratio: nominal (in / out rate) steered by the fill error (P + slow I), within +-0.5 %
-        // the fill, smoothed over ~0.5 s: packets arrive in bursts, the steering follows the trend only
-        const double k = 1.0 - std::exp (-(double) n / (0.5 * outRate));
-        smooth = smooth < 0.0 ? (double) (ready - lag) : smooth + k * ((double) (ready - lag) - smooth);
-        const double err = (smooth - target) / juce::jmax (1.0, target);
-        integ = juce::jlimit (-2.0, 2.0, integ + err * n / outRate);
-        double adj = juce::jlimit (-0.005, 0.005, 0.004 * err + 0.002 * integ);
+        // [steer] the ratio: nominal (in / out rate) times (1 + correction). After SPante's receiver (hdslave,
+        // 2026-12-15): the fill error is smoothed twice (~100 ms each), so packet bursts and uneven device blocks don't
+        // reach the pitch; the normal correction stays within +-1000 ppm (real clocks differ by far less), a faster one
+        // only while the error stays beyond 1.5 ms; and it moves at most 80 ppm per ms, so the pitch never steps.
+        // (Was P + I on a 0.5 s smoothing within +-0.5 %: logged swings of +-2000..5000 ppm, a constant pitch wobble.)
+        const double blockSec = (double) n / outRate, a1 = 1.0 - std::exp (-blockSec / 0.1);
+        // the buffer on the sender's average schedule (a smooth line through the packets' arrivals) rather than the
+        // queue at this instant, which jumps with every bunch of packets
+        double errNow = ((double) (ready - lag) - target) * 1000.0 / inRate;
+        if (const double anchor = arrivalAnchor.load(); ! std::isnan (anchor))
+        {   // trusted only while it agrees with the queue within 30 ms (a stalled thread, a machine that slept: the queue).
+            // Its LEVEL is pinned to the queue's long-run average (30 s), so the target still means the average buffer;
+            // only its moment-to-moment shape replaces the queue's jumps
+            const double sched = (anchor + (double) inRate * steerNow() - (double) rpos - (double) lag - target) * 1000.0 / inRate;
+            if (std::abs (sched - errNow) < 30.0)
+            {
+                schedOffset = steerFresh ? errNow - sched : schedOffset + ((errNow - sched) - schedOffset) * (1.0 - std::exp (-blockSec / 30.0));
+                errNow = sched + schedOffset;
+            }
+        }
+        // the error is sampled once per device block while packets come in bursts: the two beat against each other
+        // (8.7 ms bursts vs 2.7 ms blocks = a ~30 Hz ripple the smoothing let through, +-25 ppm of wobble). A 100 ms
+        // average of the samples (weighted by block time) removes the beat before the smoothing.
+        if (steerFresh) { avgSum = 0.0; avgT = 0.0; avgHead = avgTail = 0; }
+        avgQ[avgHead] = { errNow, blockSec }; avgHead = (avgHead + 1) % kAvgN;
+        avgSum += errNow * blockSec; avgT += blockSec;
+        while (avgT > 0.1 && avgTail != avgHead) { avgSum -= avgQ[avgTail].e * avgQ[avgTail].dt; avgT -= avgQ[avgTail].dt; avgTail = (avgTail + 1) % kAvgN; }
+        const double errMs = avgT > 0.0 ? avgSum / avgT : errNow;
+        if (steerFresh) { smoothA = smoothB = errMs; steerFresh = false; }
+        smoothA += (errMs - smoothA) * a1;
+        smoothB += (smoothA - smoothB) * a1;
+        steerRaw.store ((float) errNow); steerAvg.store ((float) errMs); steerSmooth.store ((float) smoothB);   // [steer] diag
+        const double normal = juce::jlimit (-0.001, 0.001, smoothB * 0.0007);
+        const double excess = juce::jmax (0.0, std::abs (smoothA) - 1.5);
+        const double desired = juce::jlimit (-0.0098, 0.0098, normal + (smoothA < 0 ? -excess : excess) * 0.0072);
+        const double slew = (std::abs (smoothA) > 1.5 ? 0.00008 : 0.000004) * blockSec * 1000.0;   // 4 ppm per ms normally
+        correction += juce::jlimit (-slew, slew, desired - correction);
+        double adj = correction;
         if (lead != nullptr)                                                 // follower: the leader's clock, plus a tiny
             adj = lead->adjShared.load()                                     // pull towards its position (sub-sample drift)
                   + juce::jlimit (-0.0002, 0.0002, 0.00002 * (double) (lead->blockPos.load() - rpos));
@@ -314,22 +367,19 @@ public:
 
     // UI
     float takePeak (int c) { return peak[c & 15].exchange (0.0f); }
-    std::atomic<int> lost { 0 }, overruns { 0 }, underruns { 0 }, packets { 0 }, resyncs { 0 };
+    std::atomic<int> lost { 0 }, overruns { 0 }, underruns { 0 }, packets { 0 }, resyncs { 0 }, late { 0 };
     std::atomic<juce::uint32> lastPacketMs { 0 };
     std::atomic<float> fillMs { 0.0f }, ratioPpm { 0.0f };
+    std::atomic<float> steerRaw { 0.0f }, steerAvg { 0.0f }, steerSmooth { 0.0f };   // [steer] diag: the error, ms
     bool alive() const { return juce::Time::getMillisecondCounter() - lastPacketMs.load() < 1000; }
 
 private:
     static constexpr int kCap = 65536, kMaxOut = 4096, kScratch = 16384;
     std::vector<float> ring;
     std::unique_ptr<juce::AbstractFifo> fifo;
-#if EMBERLINE_FAST_RESAMPLER
-    // the Windows driver: 4-point Lagrange. The 200-point windowed sinc cost ~3 ms per 128-frame block for 40 channels
-    // in a 32-bit host, more than the block lasts (measured on WORK-STUDIO: the clock thread at 101 % of a core)
-    std::vector<juce::LagrangeInterpolator> interp;
-#else
-    std::vector<juce::WindowedSincInterpolator> interp;
-#endif
+    // 48-tap polyphase windowed sinc (PolyphaseResampler.h): about -105 dB THD+N up to 20 kHz at ~2.6x the CPU of
+    // 4-point Lagrange (JUCE's 200-point WindowedSinc cost ~22x more: 3 ms per block for 40 channels in a 32-bit host)
+    std::vector<PolyphaseResampler> interp;
     std::vector<std::vector<float>> scratchIn, scratchOut;
     std::vector<float> zeros;
     double recFrac = 0.0;
@@ -352,7 +402,15 @@ private:
     juce::int64 rpos = 0;
     bool haveTs = false; uint32_t nextTs = 0; juce::int64 rtpPos = 0;   // [aes67]
     std::atomic<juce::int64> writePos { 0 };
-    double ratio = 1.0, integ = 0.0, smooth = -1.0;
+    double ratio = 1.0, smoothA = 0.0, smoothB = 0.0, correction = 0.0;    // [steer]
+    bool steerFresh = true;
+    double anchorMean = std::numeric_limits<double>::quiet_NaN();                 // [steer] network thread
+    double schedOffset = 0.0;                                                     // [steer] audio thread
+    static constexpr int kAvgN = 1024;                                      // [steer] 100 ms of blocks (>= 0.1 ms each)
+    struct AvgItem { double e = 0.0, dt = 0.0; };
+    AvgItem avgQ[kAvgN];
+    int avgHead = 0, avgTail = 0;
+    double avgSum = 0.0, avgT = 0.0;
     void skip (int frames)
     {
         if (frames <= 0) return;
@@ -479,6 +537,7 @@ public:
     // (steering then only trims the rest) and keeps at least the measured burst in reserve, so neither overfills nor
     // runs dry. Tests set testClock (seconds) to drive simulated time.
     std::function<double()> testClock;
+    void testAdd (std::shared_ptr<Stream> s) { const std::lock_guard<std::mutex> g (lock); list.push_back (std::move (s)); ++version; }   // tests
     std::atomic<double> devRateNow { 0.0 }, devBurstMs { 0.0 }, devMaxGapMs { 0.0 }, devCallbacksPerSec { 0.0 };
     std::atomic<int> devBlock { 0 };
 
@@ -522,10 +581,62 @@ public:
             const int held = s->groupLag.load();
             s->groupLag.store (now >= held ? now : juce::jmax (now, held - 1));
         }
+        targetMs += adaptiveExtra();                                                // [adaptive]
         for (auto& s : snapshot) s->pull (out, nOutCh, n, outRate, targetMs);
     }
 
+    // [adaptive] the cushion grows by itself (after SPante's receiver, hdslave 2026-12-15): the chosen receive time is
+    // where it STARTS; a stream that runs dry and then plays on (the network paused: a longer cushion would have
+    // covered it) adds 2 ms, a packet that arrives after its place was played adds 1 ms, at most once a second and at
+    // most kMaxExtraMs in all. It is kept while the SP-16 sends (audio never skips ahead to shrink it), and forgotten
+    // 5 s after everything has gone quiet. A sender that just stops is not an interruption: no packets follow.
+    float adaptiveMs() const { return extraMs.load(); }
+    static constexpr double kMaxExtraMs = 30.0;
+
 private:
+    std::atomic<float> extraMs { 0.0f };
+    double extra = 0.0, lastAliveAt = 0.0, nextIncreaseAt = 0.0, pendingSince = 0.0;
+    int seenUnder = 0, seenLate = 0;
+    juce::int64 pendingPackets = 0;
+    bool pending = false;
+    double adaptiveExtra()                                                          // audio thread
+    {
+        const double now = testClock ? testClock() * 1000.0 : juce::Time::getMillisecondCounterHiRes();
+        int under = 0, lateN = 0;
+        juce::int64 pk = 0;
+        bool anyAlive = false;
+        for (auto& s : snapshot)
+        {
+            if (! s->enabled.load()) continue;
+            under += s->underruns.load(); lateN += s->late.load(); pk += s->packets.load();
+            anyAlive = anyAlive || s->alive();
+        }
+        if (! anyAlive)
+        {
+            if (now - lastAliveAt > 5000.0) { extra = 0.0; pending = false; }
+            seenUnder = under; seenLate = lateN;
+            extraMs.store ((float) extra);
+            return extra;
+        }
+        lastAliveAt = now;
+        bool interrupted = false;
+        int step = 1;
+        if (under != seenUnder) { seenUnder = under; pending = true; pendingSince = now; pendingPackets = pk; }
+        if (pending)
+        {
+            if (pk >= pendingPackets + 4) { interrupted = true; step = 2; pending = false; }   // it played on: a real gap
+            else if (now - pendingSince > 250.0) pending = false;                          // it stopped: not one
+        }
+        if (lateN != seenLate) { seenLate = lateN; interrupted = true; }
+        if (interrupted && now >= nextIncreaseAt && extra < kMaxExtraMs)
+        {
+            extra = juce::jmin (kMaxExtraMs, extra + step);
+            nextIncreaseAt = now + 1000.0;
+        }
+        extraMs.store ((float) extra);
+        return extra;
+    }
+
     // [aes67] SAP listener (239.255.255.255:9875): announcements become known streams (by SSRC); RTP listener (5004):
     // joins each announced group and feeds the packets in. Unicast RTP to this computer works without joining.
     std::map<uint32_t, SdpInfo> known;                                            // under `lock`

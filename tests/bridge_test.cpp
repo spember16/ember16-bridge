@@ -55,6 +55,7 @@ static void run (double ppm, bool drop, const char* label)
     std::vector<float> o (256), prev;
     float* out[8] {}; out[0] = o.data();
     double t = 0.0, worstJump = 0.0, minFill = 1e9, maxFill = 0.0;
+    bridge::steerClock() = [&] { return t; };
     for (int b = 0; b < (int) (60.0 * outRate / 256); ++b)
     {
         t += 256.0 / outRate;
@@ -90,7 +91,7 @@ static void run (double ppm, bool drop, const char* label)
 static void runDevice (double realRate, int block, int burst, const char* label)
 {
     bridge::Receiver rx (16990);
-    double simT = 0.0; rx.testClock = [&] { return simT; };
+    double simT = 0.0; rx.testClock = [&] { return simT; }; bridge::steerClock() = [&] { return simT; };
     bridge::Stream s ("SP16-OUTS", "10.0.0.2", 8, 44100);
     const double f = 440.0;
     double phase = 0.0, sendT = 0.0; uint32_t frame = 0;
@@ -128,6 +129,80 @@ static void runDevice (double realRate, int block, int burst, const char* label)
     check (worstJump < maxStep, (juce::String (label) + ": the tone stays clean (no clicks)").toRawUTF8());
 }
 
+
+// [steer] after SPante's tests (hdslave): a 10 kHz tone at -6 dBFS through the receiver with the sender's clock off by
+// ppm, packets arriving in bursts of `burst` with up to jitterUs of random delay, the device pulling 128 frames;
+// after the steering settles, the output is fitted with the ideal sine (frequency found by search) and the residual is
+// what the receiver added (pitch wobble from the steering, converter noise, clicks), in dB below the tone.
+static double toneResidualDb (double ppm, int burst, double jitterUs)
+{
+    bridge::Stream s ("SP16-OUTS", "10.0.0.2", 8, 44100);
+    const double sendRate = 44100.0 * (1.0 + ppm * 1e-6), outRate = 48000.0, f = 10000.0;
+    double phase = 0.0; uint32_t frame = 0;
+    juce::Random rnd (7);
+    std::vector<std::pair<double, std::vector<uint8_t>>> inFlight;   // arrival time, packet
+    double nextSend = 0.0, t = 0.0, lastArrive = 0.0;
+    double clk = 0.0;
+    bridge::steerClock() = [&] { return clk; };                        // the receiver's clock = simulated time
+    std::vector<float> o (128), cap;
+    float* out[8] {}; out[0] = o.data();
+    double pmin = 1e9, pmax = -1e9, emin[3] = { 1e9, 1e9, 1e9 }, emax[3] = { -1e9, -1e9, -1e9 };
+    const double step = 2.0 * juce::MathConstants<double>::pi * f / 44100.0;
+    for (int b = 0; b < (int) (26.0 * outRate / 128); ++b)
+    {
+        t += 128.0 / outRate;
+        while (nextSend <= t)
+        {   // the sender makes a packet every 48 samples of its clock; the network delivers it in bursts, jittered
+            auto p = packet (48, 8, frame, phase, step);
+            for (size_t k = 0; k < p.size(); ++k) (void) k;
+            const double burstEnd = (std::floor ((double) frame / burst) + 1.0) * burst * 48.0 / sendRate;
+            const double arrive = std::max (lastArrive, burstEnd + rnd.nextDouble() * jitterUs * 1e-6);   // delayed, not reordered
+            lastArrive = arrive;
+            inFlight.push_back ({ arrive, std::move (p) });
+            ++frame; nextSend += 48.0 / sendRate;
+        }
+        std::sort (inFlight.begin(), inFlight.end(), [] (auto& a, auto& b) { return a.first < b.first; });
+        size_t k = 0;
+        for (; k < inFlight.size() && inFlight[k].first <= t; ++k)
+        { clk = inFlight[k].first; bridge::PacketInfo pi; if (bridge::parse (inFlight[k].second.data(), (int) inFlight[k].second.size(), pi)) s.push (pi); }   // at its own arrival time
+        clk = t;
+        inFlight.erase (inFlight.begin(), inFlight.begin() + (long) k);
+        std::fill (o.begin(), o.end(), 0.0f);
+        s.pull (out, 8, 128, outRate, 10.0);
+        if (t > 22.0) { cap.insert (cap.end(), o.begin(), o.end()); pmin = std::min (pmin, (double) s.ratioPpm.load()); pmax = std::max (pmax, (double) s.ratioPpm.load());
+                          for (int q = 0; q < 3; ++q) { const double v = q == 0 ? s.steerRaw.load() : q == 1 ? s.steerAvg.load() : s.steerSmooth.load(); emin[q] = std::min (emin[q], v); emax[q] = std::max (emax[q], v); } }
+    }
+    bridge::steerClock() = nullptr;
+    if (std::getenv ("STEER_DEBUG")) std::printf ("   [ppm %.0f burst %d jitter %.0f] underruns %d lost %d late %d ratio %.0f..%.0f ppm; err raw %.3f..%.3f avg %.3f..%.3f smooth %.4f..%.4f ms\n", ppm, burst, jitterUs, s.underruns.load(), s.lost.load(), s.late.load(), pmin, pmax, emin[0], emax[0], emin[1], emax[1], emin[2], emax[2]);
+    // what you'd hear: each 100 ms window is fitted with its own ideal sine (frequency searched, amplitude and phase
+    // fitted), so a slow few-ppm drift of the speed doesn't count but wobble, noise and clicks do; the worst window wins
+    const size_t win = 4800;
+    double worstDb = -200.0;
+    for (size_t w0 = 0; w0 + win <= cap.size(); w0 += win)
+    {
+        auto residual = [&] (double fo, double& amp)
+        {
+            double ss = 0, sc = 0, cc = 0, ys = 0, yc = 0;
+            const double w = 2.0 * juce::MathConstants<double>::pi * fo / outRate;
+            for (size_t i = 0; i < win; ++i) { const double sn = std::sin (w * (double) i), cs = std::cos (w * (double) i), y = cap[w0 + i]; ss += sn * sn; sc += sn * cs; cc += cs * cs; ys += y * sn; yc += y * cs; }
+            const double det = ss * cc - sc * sc, A = (ys * cc - yc * sc) / det, B = (yc * ss - ys * sc) / det;
+            double e = 0;
+            for (size_t i = 0; i < win; ++i) { const double d = cap[w0 + i] - (A * std::sin (w * (double) i) + B * std::cos (w * (double) i)); e += d * d; }
+            amp = std::sqrt (A * A + B * B);
+            return std::sqrt (e / (double) win);
+        };
+        double lo = f * (1.0 + ppm * 1e-6) - 2.0, hi = f * (1.0 + ppm * 1e-6) + 2.0, amp = 0;
+        for (int it = 0; it < 40; ++it)
+        {
+            const double m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3;
+            if (residual (m1, amp) < residual (m2, amp)) hi = m2; else lo = m1;
+        }
+        const double r = residual (0.5 * (lo + hi), amp);
+        worstDb = std::max (worstDb, 20.0 * std::log10 (std::max (1e-12, r / (amp / std::sqrt (2.0)))));
+    }
+    return worstDb;
+}
+
 int main()
 {
     juce::ScopedJuceInitialiser_GUI init;
@@ -156,6 +231,7 @@ int main()
         fol->leader = lead.get(); fol->leaderHold = lead;
         const double sendRate = 44100.0 * 1.0001, outRate = 48000.0;
         double ph8 = 0, ph2 = 0, sendT8 = 0, sendT2 = 0, t = 0; uint32_t f8 = 0, f2 = 0;
+        bridge::steerClock() = [&] { return t; };
         const double inc = 2.0 * juce::MathConstants<double>::pi * 300.0 / 44100.0;
         std::vector<float> o8 (256), o2 (256); float* out8[8] {}; out8[0] = o8.data(); float* out2[2] {}; out2[0] = o2.data();
         double worst = 0, liveAt = -1, worstT = 0; int worstI = 0; bool started = false;
@@ -298,8 +374,10 @@ int main()
         std::vector<std::vector<float>> out (40, std::vector<float> (48));
         std::vector<float*> ptr (40);
         juce::int64 at[3] = { -1, -1, -1 }; juce::int64 frame = 0;
+        double simT = 0.0; bridge::steerClock() = [&] { return simT; };      // 1 ms per packet / block
         for (int k = 0; k < 900; ++k)
         {
+            simT += 0.001;
             const uint32_t ts = ts0 + 48u * (uint32_t) k;
             auto a = spantePacket (8, (uint16_t) k, ts, 1, click); lead->pushRtp (ts, a.data() + 12, 48);
             if (k >= 3) { auto b = spantePacket (8, (uint16_t) k, ts, 2, click); up->pushRtp (ts, b.data() + 12, 48); }
@@ -312,6 +390,7 @@ int main()
             frame += 48;
         }
         const bool mono = out.size() > 3 && lead->pairs() == 8 && lead->chL (3) == 3 && lead->chR (3) == 3 && mix->pairs() == 3 && mix->chR (2) == 5;
+        bridge::steerClock() = nullptr;
         juce::String b; b << "spante alignment: click on track 1 / track 9 / master at output samples " << at[0] << " / " << at[1] << " / " << at[2];
         check (at[0] > 0 && at[0] == at[1] && at[0] == at[2], b.toRawUTF8());
         check (mono, "spante layout: 8 mono tracks per track flow, the mixes as 3 stereo pairs");
@@ -446,6 +525,55 @@ int main()
         juce::Thread::sleep (100);
         check (ctl.getState() == bridge::SpanteControl::State::busy, "spante handshake: BUSY is reported (the unit streams elsewhere)");
         ctl.choose ("");
+    }
+
+    {   // [steer] the steering adds no audible pitch wobble (after SPante's clock_correction_adds_no_audible_modulation)
+        if (std::getenv ("STEER_DEBUG")) std::printf ("   baseline 0 ppm steady: %.1f dB; 0 ppm bursts 8: %.1f dB\n", toneResidualDb (0.0, 1, 0.0), toneResidualDb (0.0, 8, 0.0));
+        const double steady = toneResidualDb (250.0, 1, 0.0), bursty = toneResidualDb (250.0, 8, 0.0), jitter = toneResidualDb (250.0, 8, 2000.0);
+        char b[220];
+        std::snprintf (b, sizeof b, "steering: a 10 kHz tone through the receiver, 250 ppm apart: residual %.1f dB steady, %.1f dB in bursts of 8, %.1f dB with 2 ms jitter",
+                       steady, bursty, jitter);
+        check (steady < -70.0 && bursty < -70.0 && jitter < -60.0, b);
+    }
+    {   // [adaptive] the cushion grows on a pause the stream plays on from, and on a late packet; a sender that stops
+        // doesn't count; it is bounded and kept for the session
+        bridge::Receiver rx (16994);
+        double simT = 0.0; rx.testClock = [&] { return simT; }; bridge::steerClock() = [&] { return simT; }; bridge::steerClock() = [&] { return simT; };
+        auto s = std::make_shared<bridge::Stream> ("SP16-OUTS", "10.0.0.2", 8, 44100);
+        rx.testAdd (s);
+        double phase = 0.0, sendT = 0.0; uint32_t frame = 0;
+        std::vector<float> o (128); float* out[8] {}; out[0] = o.data();
+        auto runFor = [&] (double secs, double pauseEvery, double pauseLen)
+        {
+            const double end = simT + secs;
+            while (simT < end)
+            {
+                simT += 128.0 / 48000.0;
+                const bool paused = pauseEvery > 0 && std::fmod (simT, pauseEvery) < pauseLen;
+                while (! paused && sendT <= simT)
+                { auto p = packet (48, 8, frame, phase, 0.06); bridge::PacketInfo pi; if (bridge::parse (p.data(), (int) p.size(), pi)) s->push (pi); ++frame; sendT += 48.0 / 44100.0; }
+                if (paused) sendT = std::max (sendT, simT - 0.2);                    // the network holds them back: they come in a burst
+                std::fill (o.begin(), o.end(), 0.0f);
+                rx.render (out, 8, 128, 48000.0, 5.0);
+            }
+        };
+        runFor (5.0, 0.0, 0.0);
+        const float start = rx.adaptiveMs();
+        runFor (6.0, 1.5, 0.03);                                                    // a 30 ms network pause every 1.5 s
+        const float afterPauses = rx.adaptiveMs();
+        runFor (20.0, 1.5, 0.03);
+        const float later = rx.adaptiveMs();
+        { auto p = packet (48, 8, frame - 50, phase, 0.06); bridge::PacketInfo pi; bridge::parse (p.data(), (int) p.size(), pi); s->push (pi); }   // a late packet
+        runFor (1.5, 0.0, 0.0);
+        const float afterLate = rx.adaptiveMs();
+        char b[200];
+        std::snprintf (b, sizeof b, "adaptive cushion: %.0f ms at the start, %.0f after 30 ms pauses, %.0f later (pauses covered), %.0f after a late packet",
+                       start, afterPauses, later, afterLate);
+        check (start == 0.0f && afterPauses >= 2.0f && later <= (float) bridge::Receiver::kMaxExtraMs && afterLate > later - 0.5f && s->late.load() == 1, b);
+        // the sender stops for 3 s: the stream runs dry but nothing follows: not an interruption
+        const float beforeStop = rx.adaptiveMs();
+        { const double end = simT + 3.0; while (simT < end) { simT += 128.0 / 48000.0; std::fill (o.begin(), o.end(), 0.0f); rx.render (out, 8, 128, 48000.0, 5.0); } }
+        check (rx.adaptiveMs() == beforeStop, "adaptive cushion: a sender that stops does not raise it");
     }
     std::printf ("bridge_test: %s\n", fails ? (juce::String (fails) + " failed").toRawUTF8() : "all passed");
     return fails ? 1 : 0;
