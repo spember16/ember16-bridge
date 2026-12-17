@@ -124,8 +124,8 @@ class Camera(private val ctx: Context, private val view: TextureView) {
     fun release() { close(); previewSurface?.release(); previewSurface = null; thread.quitSafely() }
 }
 
-class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotation: Int) {
-    val name: String = SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.US).format(Date())
+// name = the WAV take's name, so the film and its WAVs are one take in TAKES
+class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotation: Int, val name: String) {
     val folder = "Movies/EMBERLINE/"
     @Volatile var error: String? = null; private set
     @Volatile var finished = false; private set
