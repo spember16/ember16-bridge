@@ -168,6 +168,8 @@ static double toneResidualDb (double ppm, int burst, double jitterUs, int devBur
         clk = t;
         inFlight.erase (inFlight.begin(), inFlight.begin() + (long) k);
         std::fill (o.begin(), o.end(), 0.0f);
+        // (the device's re-measured rate wanders a few Hz, but playoutRate only passes it on beyond 0.2 %: the stream sees
+        // the nominal rate, checked by the "measured pace" test below)
         s.pull (out, 8, 128, outRate, cushionMs);
         if (t > 22.0) { cap.insert (cap.end(), o.begin(), o.end()); pmin = std::min (pmin, (double) s.ratioPpm.load()); pmax = std::max (pmax, (double) s.ratioPpm.load());
                           for (int q = 0; q < 3; ++q) { const double v = q == 0 ? s.steerRaw.load() : q == 1 ? s.steerAvg.load() : s.steerSmooth.load(); emin[q] = std::min (emin[q], v); emax[q] = std::max (emax[q], v); } }
@@ -535,6 +537,18 @@ int main()
         std::snprintf (b, sizeof b, "steering: a 10 kHz tone through the receiver, 250 ppm apart: residual %.1f dB steady, %.1f dB in bursts of 8, %.1f dB with 2 ms jitter, %.1f dB with the device taking 4 blocks at once too",
                        steady, bursty, jitter, device);
         check (steady < -70.0 && bursty < -70.0 && jitter < -60.0 && device < -60.0, b);
+    }
+    {   // [steer] a re-measured device rate a few Hz off is not passed on (it moved the pitch); a rate 0.5 % off is
+        bridge::Receiver rx (16995);
+        double simT = 0.0; rx.testClock = [&] { return simT; };
+        double tgt = 10.0;
+        double small = 0.0, big = 0.0;
+        for (int k = 0; k < 4 * 375 * 12; ++k) { simT += 128.0 / 48010.0; tgt = 10.0; small = rx.playoutRate (128, 48000.0, tgt); }
+        bridge::Receiver rx2 (16996);
+        double simT2 = 0.0; rx2.testClock = [&] { return simT2; };
+        for (int k = 0; k < 4 * 375 * 12; ++k) { simT2 += 128.0 / 48240.0; tgt = 10.0; big = rx2.playoutRate (128, 48000.0, tgt); }
+        char b[160]; std::snprintf (b, sizeof b, "measured pace: a device 10 Hz off plays at %.0f (nominal), one 240 Hz off at %.0f (measured)", small, big);
+        check (std::abs (small - 48000.0) < 0.5 && std::abs (big - 48240.0) < 20.0, b);
     }
     {   // [adaptive] the cushion grows on a pause the stream plays on from, and on a late packet; a sender that stops
         // doesn't count; it is bounded and kept for the session

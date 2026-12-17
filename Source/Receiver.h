@@ -287,13 +287,16 @@ public:
         // where the reader is at this instant jumps too. devAhead = how many output frames this device has taken
         // beyond its own average schedule (mean of taken - outRate * t, ~1 s); the read position is counted back by it.
         const double tNow = steerNow();
-        {
-            const double eDev = outTaken - outRate * tNow;
-            if (std::isnan (devAnchor) || std::abs (eDev - devAnchor) > outRate * 0.5 || std::abs (outRate - devAnchorRate) > 1.0)
-            { devAnchor = eDev; devAnchorRate = outRate; }
-            else devAnchor += (eDev - devAnchor) * (1.0 - std::exp (-(double) n / outRate));
+        {   // the device's schedule built step by step (its measured rate x the time since the last block), so a rate
+            // [devclock] re-measures a few Hz differently only moves what comes after it (rate x the whole time since
+            // the start made 1 Hz = a jump of one frame per second of running: unit 2026-12-16, +-9800 ppm and gaps)
+            if (std::isnan (devSched)) { devSched = outTaken; devLastT = tNow; devOffset = 0.0; }
+            else { devSched += outRate * juce::jlimit (0.0, 1.0, tNow - devLastT); devLastT = tNow; }
+            const double eDev = outTaken - devSched;
+            if (std::abs (eDev - devOffset) > outRate * 0.5) devOffset = eDev;           // a stall: start again from here
+            else devOffset += (eDev - devOffset) * (1.0 - std::exp (-(double) n / outRate));
         }
-        const double devAhead = outTaken - (devAnchor + outRate * tNow);
+        const double devAhead = (outTaken - devSched) - devOffset;
         outTaken += n;
         const double rposEff = (double) rpos - devAhead * (double) inRate / outRate;
         if (const double anchor = arrivalAnchor.load(); ! std::isnan (anchor))
@@ -419,7 +422,7 @@ private:
     bool steerFresh = true;
     double anchorMean = std::numeric_limits<double>::quiet_NaN();                 // [steer] network thread
     double schedOffset = 0.0;                                                     // [steer] audio thread
-    double outTaken = 0.0, devAnchor = std::numeric_limits<double>::quiet_NaN(), devAnchorRate = 0.0;   // [steer] audio thread
+    double outTaken = 0.0, devSched = std::numeric_limits<double>::quiet_NaN(), devLastT = 0.0, devOffset = 0.0;   // [steer] audio thread
     static constexpr int kAvgN = 1024;                                      // [steer] 100 ms of blocks (>= 0.1 ms each)
     struct AvgItem { double e = 0.0, dt = 0.0; };
     AvgItem avgQ[kAvgN];
@@ -559,11 +562,20 @@ public:
     // raised to cover the device's bursts
     double playoutRate (int n, double outRate, double& targetMs)
     {
-        const double effRate = deviceClock (n, outRate);
+        const double measured = deviceClock (n, outRate);
+        // [steer] the measured pace only for a device that is really off (VB-Matrix's VASIO: 44.6 kHz for 48000): a
+        // real clock within 0.2 % is the steering's job, and the re-measured value (47993..48012 Hz every few seconds on
+        // a normal card) fed straight into the ratio moved the pitch each time
+        const double effRate = std::abs (measured / outRate - 1.0) > 0.002 ? measured : outRate;
+        // the bursts: the largest seen, falling back by 1 ms per 10 s (it moved 6.7 <-> 10.6 ms every few seconds,
+        // and the target with it, which the steering then chased)
         const double burstMs = devBurstMs.load (std::memory_order_relaxed);
-        if (burstMs > 0.0) targetMs = juce::jmax (targetMs, burstMs + 1000.0 * n / effRate + 2.0);
+        const double blockSec = (double) n / outRate;
+        burstHeld = burstMs > burstHeld ? burstMs : juce::jmax (burstMs, burstHeld - 0.1 * blockSec);
+        if (burstHeld > 0.0) targetMs = juce::jmax (targetMs, burstHeld + 1000.0 * n / effRate + 2.0);
         return effRate;
     }
+    double burstHeld = 0.0;                                                      // audio thread
 
     // audio thread: every enabled stream into the device buffers (cleared by the caller)
     void render (float* const* out, int nOutCh, int n, double outRate, double targetMs)
