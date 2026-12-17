@@ -856,7 +856,9 @@ private:
                 for (auto& s : rx->streams())
                     if (s->alive())
                         line << " | " << s->name << (s->leader == nullptr ? " lead lag " + juce::String (s->groupLag.load() * 1000.0 / s->inRate, 1) : juce::String()) << " fill " << juce::String (s->fillMs.load(), 1) << " ppm " << juce::String (s->ratioPpm.load(), 0)
-                             << " gaps " << s->underruns.load() << " resync " << s->resyncs.load() << " lost " << s->lost.load();
+                             << " gaps " << s->underruns.load() << " resync " << s->resyncs.load() << " lost " << s->lost.load()
+                             << (s->leader == nullptr ? " err " + juce::String (s->steerRaw.load(), 2) + "/" + juce::String (s->steerAvg.load(), 2) + "/"
+                                                          + juce::String (s->steerSmooth.load(), 3) + " ms" : juce::String());
                 log.appendText (line + "\n");
             }
         }

@@ -601,8 +601,16 @@ public:
             if (s->leader != nullptr) continue;
             juce::int64 worst = 0;
             const juce::int64 mine = s->written();
+            const double mineA = s->arrivalAnchor.load();
             for (auto& f : snapshot)
-                if (f->leader == s.get() && f->enabled.load() && f->alive()) worst = juce::jmax (worst, mine - f->written());
+                if (f->leader == s.get() && f->enabled.load() && f->alive())
+                {   // [steer] from the streams' smooth arrival schedules when both have one (the packets that happen to be
+                    // in at this instant made the lag jump with every arrival order, and the steering with it)
+                    const double fA = f->arrivalAnchor.load();
+                    const juce::int64 d = ! std::isnan (mineA) && ! std::isnan (fA) && s->inRate == f->inRate
+                                            ? (juce::int64) std::llround (mineA - fA) : mine - f->written();
+                    worst = juce::jmax (worst, d);
+                }
             const int now = (int) juce::jlimit ((juce::int64) 0, (juce::int64) (s->inRate / 5), worst);
             const int held = s->groupLag.load();
             s->groupLag.store (now >= held ? now : juce::jmax (now, held - 1));
