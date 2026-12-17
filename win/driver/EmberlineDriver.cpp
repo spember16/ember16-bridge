@@ -8,7 +8,6 @@
 // locks or allocation on the clock thread's audio path, the thread joined before stop() returns, every COM entry point
 // guarded. Built with the Steinberg ASIO SDK under its GPLv3 option; ASIO is a trademark of Steinberg Media
 // Technologies GmbH. AGPL-3.0, as the Bridge.
-#define EMBERLINE_FAST_RESAMPLER 1
 #include "JuceHeader.h"
 #include "../../Source/Receiver.h"
 #include "EmberlineDriver.h"
@@ -222,7 +221,7 @@ public:
         catch (...) { setError ("EMBERLINE could not start its network receiver."); rx.reset(); return ASIOFalse; }
     }
     void getDriverName (char* name) override { lstrcpynA (name, EMBERLINE_DRIVER_NAME, 32); }
-    long getDriverVersion() override { return 1; }
+    long getDriverVersion() override { return 3; }   // 0.3.0
     void getErrorMessage (char* s) override { lstrcpynA (s, error, 124); }
     ASIOError start() override
     {
@@ -367,6 +366,9 @@ private:
     LARGE_INTEGER qpf {}, qpc0 {};
     long long tgt0Ns = 0;
     bool usingMmcss = false;
+    juce::StringArray badClock;                 // [pace] clock thread: outputs measured off their rate (this session)
+    bool clockRetry = false;
+    std::atomic<double> measuredPace { 0.0 };
     std::thread panelThread;
     std::atomic<HWND> panelWnd { nullptr };
 
@@ -693,7 +695,9 @@ private:
         const double bufMs = kBufSizes[p.bufSel] * 1000.0 / rate;
         segments (92.0f, "Buffer size", juce::String (bufMs, 1) + " ms per buffer at " + juce::String ((int) rate / 1000) + " kHz", 5, p.bufSel,
                   p.bufSaved, hBuf0, [] (int i) { return juce::String (kBufSizes[i]); });
-        segments (168.0f, "Network cushion", "Raise it if you hear gaps; 10 ms suits a wired network", 6, p.cushSel, p.cushSaved, hCush0,
+        const float grown = rx != nullptr ? rx->adaptiveMs() : 0.0f;
+        segments (168.0f, "Network cushion", grown > 0.5f ? "Starts here; grown by " + juce::String ((int) std::lround (grown)) + " ms for this network"
+                                                           : juce::String ("Where it starts; it grows by itself if the network needs more"), 6, p.cushSel, p.cushSaved, hCush0,
                   [] (int i) { return juce::String (kCushions[i]) + " ms"; });
 
         // clock picker
@@ -847,6 +851,7 @@ private:
                      << juce::String (fillUsMax.exchange (0) / 1000.0, 2) << " ms (budget " << juce::String (bufSize * 1000.0 / rate, 2) << ")"
                      << " | host avg " << juce::String (hostCalls.load() > 0 ? hostUsSum.load() / 1000.0 / hostCalls.load() : 0.0, 3) << " ms max "
                      << juce::String (hostUsMax.exchange (0) / 1000.0, 2) << " ms, dry ticks " << dryTicks.load()
+                     << " | cushion " << juce::String (receiveMs, 0) << "+" << juce::String (rx->adaptiveMs(), 0) << " ms"
                      << " | measured " << juce::String (rx->devRateNow.load(), 1) << " burst " << juce::String (rx->devBurstMs.load(), 1) << " ms";
                 for (auto& s : rx->streams())
                     if (s->alive())
@@ -892,7 +897,13 @@ private:
         tgt0Ns = (long long) timeGetTime() * 1000000LL;                   // ASIO system time: timeGetTime() based, ns
         const bool com = SUCCEEDED (CoInitializeEx (nullptr, COINIT_MULTITHREADED));
         bool done = false;
-        if (readDword ("ClockMode", 0) == 0) done = wasapiLoop();
+        if (readDword ("ClockMode", 0) == 0)
+            for (int attempt = 0; attempt < 4 && running.load(); ++attempt)    // [pace] a wrong-paced output: the next one
+            {
+                clockRetry = false;
+                done = wasapiLoop();
+                if (done || ! clockRetry) break;
+            }
         else setClockInfo ("timer (ClockMode = 1)");
         if (! done && running.load()) timerLoop();
         if (com) CoUninitialize();
@@ -941,7 +952,8 @@ private:
         Com<IMMDeviceEnumerator> en;
         if (FAILED (CoCreateInstance (__uuidof (MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof (IMMDeviceEnumerator), (void**) en.put())))
         { setClockInfo ("timer (no Windows audio device list)"); return false; }
-        const juce::String want = readString ("ClockDevice");
+        juce::String want = readString ("ClockDevice");
+        for (auto& b : badClock) if (want.isNotEmpty() && b.containsIgnoreCase (want)) want = {};   // [pace] the chosen one was off: automatic
         Com<IMMDevice> dev;
         juce::String devName;
         auto nameOf = [] (IMMDevice* d) -> juce::String
@@ -973,6 +985,7 @@ private:
                 if (FAILED (all->Item (i, d.put()))) continue;
                 const auto n = nameOf (d.p);
                 if (want.isNotEmpty() ? ! n.containsIgnoreCase (want) : isVirtualOutput (n)) continue;
+                if (badClock.contains (n)) continue;                            // [pace] measured off earlier
                 double ms = 10.0;                                             // without IAudioClient3: the classic 10 ms
                 {
                     Com<IAudioClient3> c3;
@@ -1047,6 +1060,11 @@ private:
         if (timer == nullptr) timer = CreateWaitableTimerW (nullptr, FALSE, nullptr);
         double owed = 0.0, nextDue = 0.0;
         LARGE_INTEGER last; QueryPerformanceCounter (&last);
+        // [pace] the first 3 s: does this output really play at its rate? An interface that another program (VB-Audio
+        // Matrix) holds through ASIO can run its Windows side at another rate (the X-Air: ~44.5 kHz for "48000", 2026-12-16)
+        const LARGE_INTEGER started = last;
+        unsigned long long consumed = 0;
+        bool paceChecked = false;
         bool ok = true;
         auto credit = [&]() -> bool
         {
@@ -1059,6 +1077,7 @@ private:
             if (pad == 0) ++dryTicks;                                    // the device had nothing left: frames went uncounted
             const UINT32 nfree = total - pad;
             writeSilence (nfree);
+            consumed += nfree;                                                // [pace]
             owed += nfree * ratio;
             // only a real stall (over 100 ms) is skipped instead of handed over
             if (owed > 0.1 * rate + bufSize) { ++lateCount; owed = std::fmod (owed, (double) bufSize); }
@@ -1067,6 +1086,23 @@ private:
         while (running.load())
         {
             LARGE_INTEGER now; QueryPerformanceCounter (&now);
+            if (! paceChecked)
+            {
+                const double secs = (double) (now.QuadPart - started.QuadPart) / (double) qpf.QuadPart;
+                if (secs >= 3.0)
+                {
+                    paceChecked = true;
+                    const double pace = (double) consumed / secs;
+                    if (std::abs (pace / engineRate - 1.0) > 0.005)
+                    {
+                        badClock.add (devName);
+                        setClockInfo ("\"" + devName + "\" plays at " + juce::String (pace, 0) + " Hz, not " + juce::String ((int) engineRate)
+                                      + " (another program holds it?): trying another output");
+                        clockRetry = true; ok = false; break;
+                    }
+                    measuredPace.store (pace);
+                }
+            }
             if (owed >= bufSize)
             {
                 if (nextDue <= 0.0) nextDue = (double) now.QuadPart;
@@ -1093,6 +1129,7 @@ private:
         if (timer != nullptr) CloseHandle (timer);
         client->Stop();
         CloseHandle (ev);
+        if (clockRetry) return false;
         if (! ok && running.load()) { setClockInfo ("timer (" + devName + " stopped delivering)"); return false; }
         return true;
     }

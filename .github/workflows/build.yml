@@ -86,3 +86,24 @@ jobs:
           path: |
             build/Release/Emberline.dll
             build/Release/emberline-driver-test.exe
+  driver-package:
+    # the EMBERLINE driver package: both drivers + Install / Uninstall EMBERLINE.cmd + README + licences, one zip
+    needs: [build, driver-x86]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: EMBERLINE-Driver-Windows-x64, path: pkg/x64 }
+      - uses: actions/download-artifact@v4
+        with: { name: EMBERLINE-Driver-Windows-x86, path: pkg/x86 }
+      - name: Assemble
+        run: |
+          rm -f pkg/x64/emberline-driver-test.exe pkg/x86/emberline-driver-test.exe
+          cp win/driver/package/*.cmd win/driver/package/README.txt pkg/
+          mkdir -p pkg/LICENSES && cp LICENSE pkg/LICENSES/EMBERLINE-AGPL-3.0.txt && cp Resources/fonts/OFL.txt pkg/LICENSES/Barlow-OFL.txt
+          printf 'The EMBERLINE driver uses the Steinberg ASIO SDK 2.3.4 under its GNU GPLv3 option.\nASIO is a trademark of Steinberg Media Technologies GmbH.\nhttps://www.steinberg.net/developers/\n' > pkg/LICENSES/ASIO-SDK-GPLv3.txt
+          sed -i 's/$/\r/' pkg/*.cmd pkg/README.txt pkg/LICENSES/*.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EMBERLINE-Driver-Windows
+          path: pkg/
