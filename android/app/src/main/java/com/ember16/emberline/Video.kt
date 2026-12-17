@@ -156,6 +156,8 @@ class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotatio
     private var anchored = false
     private var nextPos = 0L                // sender sample position expected next
     private var driftEma = 0.0              // ms: arrival vs where the samples sit, smoothed
+    private var trim = 0L                   // samples still to cut from the stream's start (it began before the take's time 0)
+    private var sinceNudge = 0              // packets since the last drift nudge
     private val pcmQ = java.util.concurrent.ArrayBlockingQueue<ShortArray>(2000)
 
     init {
@@ -212,24 +214,29 @@ class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotatio
             if (arrivalNanos == 0L) return
             anchored = true
             val at = (arriveUs - baseUs) * rate / 1_000_000          // where this packet's first sample sits in the take
-            if (at > fed) silence((at - fed).toInt())
-            nextPos = pos - maxOf(0L, fed - at)                       // (late start: its first samples fall before what is fed)
+            if (at > fed) silence((at - fed).toInt()) else trim = fed - at   // early: what overlaps the lead-in silence is cut
+            nextPos = pos
         }
         var gap = pos - nextPos
         if (gap in 1 until rate.toLong()) { silence(gap.toInt()); nextPos = pos }     // lost packets: silence
         else if (gap < 0 && -gap < pk.samples) { /* overlap: trimmed below */ }
         else if (gap != 0L) nextPos = pos                                              // a restart: carry on
-        val skip = (nextPos - pos).toInt().coerceIn(0, pk.samples)
+        var skip = (nextPos - pos).toInt().coerceIn(0, pk.samples)
+        if (trim > 0) { val k = minOf(trim, (pk.samples - skip).toLong()).toInt(); skip += k; trim -= k }
         var n = pk.samples - skip
+        if (n <= 0) { nextPos = pos + pk.samples; return }
         // clock drift: compare where the samples sit with when they arrived; nudge by one sample at a time
         if (arrivalNanos != 0L) {
             val sitUs = baseUs + fed * 1_000_000 / rate
             val errMs = (arriveUs - sitUs) / 1000.0
-            driftEma += (errMs - driftEma) * 0.002
+            driftEma += (errMs - driftEma) * 0.0005             // ~2000 packets (~2 s) of smoothing: Wi-Fi jitter averages out
         }
+        // at most one sample per 200 packets (~0.2 s, 110 ppm): the clocks differ by tens of ppm
         var dup = false
-        if (driftEma > 8.0 && n > 1) { dup = true; driftEma -= 1000.0 / rate }         // arriving late: stretch one sample
-        else if (driftEma < -8.0 && n > 1) { n--; driftEma += 1000.0 / rate }          // arriving early: drop one sample
+        if (++sinceNudge >= 200 && n > 1) {
+            if (driftEma > 4.0) { dup = true; driftEma -= 1000.0 / rate; sinceNudge = 0 }       // arriving late: stretch one sample
+            else if (driftEma < -4.0) { n--; driftEma += 1000.0 / rate; sinceNudge = 0 }        // arriving early: drop one sample
+        }
         val pcm = ShortArray((n + if (dup) 1 else 0) * 2)
         var o = 0
         val r = minOf(1, pk.channels - 1)
