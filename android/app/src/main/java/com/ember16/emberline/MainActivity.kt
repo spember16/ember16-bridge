@@ -21,6 +21,9 @@ import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.OrientationEventListener
+import android.view.TextureView
+import android.widget.FrameLayout
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -43,6 +46,16 @@ class MainActivity : Activity() {
     private lateinit var recInfo: TextView
     private lateinit var modeBtn: Button
     private lateinit var monBtn: Button
+    // [camera]
+    private lateinit var camBtn: Button
+    private lateinit var flipBtn: Button
+    private lateinit var preview: TextureView
+    private lateinit var previewBox: FrameLayout
+    private var camera: Camera? = null
+    private var cameraOn = false
+    private var lastVideo: VideoTake? = null
+    private var deviceRotation = 0
+    private lateinit var orient: OrientationEventListener
     private val ui = Handler(Looper.getMainLooper())
 
     private fun dp(v: Float) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
@@ -75,6 +88,19 @@ class MainActivity : Activity() {
         col.addView(text(28f, ember, true).apply { text = "EMBERLINE"; letterSpacing = 0.08f })
         where = text(15f, fg).apply { minLines = 5; maxLines = 5 }; col.addView(where)   // fixed heights: the buttons never move
         source = text(14f, dim).apply { minLines = 2; maxLines = 2 }; col.addView(source)
+        // [camera] the preview, shown while CAMERA is on (a square, the image centre-cropped into it)
+        previewBox = FrameLayout(this).apply { visibility = View.GONE }
+        preview = TextureView(this).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(t: android.graphics.SurfaceTexture, w: Int, h: Int) { if (cameraOn) camera?.open() }
+                override fun onSurfaceTextureSizeChanged(t: android.graphics.SurfaceTexture, w: Int, h: Int) { camera?.fitPreview() }
+                override fun onSurfaceTextureDestroyed(t: android.graphics.SurfaceTexture) = true
+                override fun onSurfaceTextureUpdated(t: android.graphics.SurfaceTexture) {}
+            }
+        }
+        previewBox.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        val sw = resources.displayMetrics.widthPixels - dp(40f).toInt()
+        col.addView(previewBox, LinearLayout.LayoutParams(-1, sw).apply { topMargin = dp(8f).toInt() })
         meter = Meter(this); col.addView(meter, LinearLayout.LayoutParams(-1, dp(56f).toInt()).apply { topMargin = dp(12f).toInt() })
 
         recBtn = Button(this).apply {
@@ -91,16 +117,26 @@ class MainActivity : Activity() {
         monBtn = button("").apply { setOnClickListener { Engine.setMonitor(!Engine.monitorOn); refresh() } }
         row.addView(modeBtn); row.addView(monBtn)
         col.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16f).toInt() })
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        camBtn = button("").apply { setOnClickListener { toggleCamera() } }
+        flipBtn = button("Flip camera").apply { setOnClickListener { if (Engine.video == null) camera?.flip() } }
+        row2.addView(camBtn); row2.addView(flipBtn)
+        col.addView(row2, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10f).toInt() })
         col.addView(text(13f, dim).apply {
             text = "MAIN records the stereo mix. ALL TRACKS records every stem the SP-16 sends " +
                 "(set NETWORK AUDIO to TRACKS on the SP-16). Takes go to Music/EMBERLINE on this phone, " +
                 "24-bit 44.1 kHz WAV, exactly as the SP-16 sent them.\n\n" +
-                "MONITOR plays the mix on this phone about 0.1 s late: for checking, not for playing along."
+                "MONITOR plays the mix on this phone about 0.1 s late: for checking, not for playing along.\n\n" +
+                "CAMERA films the jam: RECORD then also saves a video to Movies/EMBERLINE with the SP-16's mix as " +
+                "its sound (not the phone's microphone), lined up with the picture. Keep the app open while filming."
             setPadding(0, dp(20f).toInt(), 0, 0)
         })
 
         setContentView(ScrollView(this).apply { setBackgroundColor(bg); addView(col) })
 
+        orient = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(d: Int) { if (d != ORIENTATION_UNKNOWN) deviceRotation = ((d + 45) / 90 * 90) % 360 }
+        }
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
     }
@@ -110,6 +146,45 @@ class MainActivity : Activity() {
         startForegroundService(Intent(this, EmberlineService::class.java))
         tick()
     }
+
+    override fun onResume() { super.onResume(); orient.enable(); if (cameraOn && preview.isAvailable) camera?.open() }
+
+    override fun onPause() {
+        super.onPause()
+        orient.disable()
+        stopVideo()                                   // the camera closes with the app: the film ends, the WAV goes on
+        camera?.close()
+    }
+
+    override fun onDestroy() { super.onDestroy(); camera?.release(); camera = null }
+
+    override fun onRequestPermissionsResult(rq: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(rq, perms, res)
+        if (rq == 2 && res.firstOrNull() == PackageManager.PERMISSION_GRANTED) toggleCamera()
+    }
+
+    private fun toggleCamera() {
+        if (Engine.video != null) return
+        if (!cameraOn && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 2); return
+        }
+        cameraOn = !cameraOn
+        previewBox.visibility = if (cameraOn) View.VISIBLE else View.GONE
+        val lines = if (cameraOn) 2 else 5                 // room for the preview: RECORD stays on screen
+        where.minLines = lines; where.maxLines = lines
+        source.minLines = 1; source.maxLines = if (cameraOn) 1 else 2
+        if (cameraOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            val c = camera ?: Camera(this, preview).also { camera = it }
+            if (preview.isAvailable) c.open()
+        } else {
+            camera?.close()
+            if (Engine.take == null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        refresh()
+    }
+
+    private fun stopVideo() { Engine.video?.let { Engine.video = null; it.stop(); lastVideo = it } }
 
     override fun onStop() {
         super.onStop()
@@ -130,9 +205,14 @@ class MainActivity : Activity() {
     private fun toggleRecord() {
         if (Engine.take != null) {
             Engine.stopRecording()
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            stopVideo()
+            if (!cameraOn) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             Engine.startRecording()
+            val c = camera
+            if (cameraOn && c != null) {
+                try { Engine.video = VideoTake(this, c, deviceRotation) } catch (e: Exception) { android.util.Log.e("emberline", "video", e); recInfo.text = "Camera: ${e.message}" }
+            }
             // refresh the notification text
             startForegroundService(Intent(this, EmberlineService::class.java))
         }
@@ -166,7 +246,10 @@ class MainActivity : Activity() {
             val ch = mine.sumOf { it.channels }
             val lost = mine.sumOf { it.lost }
             val mode = if (mine.any { it.name == "SP16-MASTER" }) "TRACKS" else if (main.name == "SP16-OUTS") "OUTPUTS" else main.name
+            val twice = mine.any { it.copies > 0 }
+            val rec = mine.sumOf { it.recovered }
             source.text = "$mode · ${mine.size} stream${if (mine.size == 1) "" else "s"}, $ch ch · lost packets $lost" +
+                (if (twice) " · SEND TWICE on, $rec recovered" else "") +
                 if (Engine.monitorOn && Engine.monitor.underruns > 0) " · monitor gaps ${Engine.monitor.underruns}" else ""
             meter.set(main.peak[0], main.peak[minOf(1, main.channels - 1)])
             main.peak.fill(0f)
@@ -176,7 +259,7 @@ class MainActivity : Activity() {
         if (t != null) {
             recBtn.text = "STOP  " + fmtTime(now - t.startedMs)
             recBtn.setTextColor(Color.WHITE); recBtn.background = pill(rec, true)
-            recInfo.text = "${t.files} file${if (t.files == 1) "" else "s"} · ${fmtSize(t.bytes)}" +
+            recInfo.text = (if (Engine.video != null) "Filming · " else "") + "${t.files} file${if (t.files == 1) "" else "s"} · ${fmtSize(t.bytes)}" +
                 (if (t.dropped.get() > 0) " · ${t.dropped.get()} packets not written (phone too slow)" else "") +
                 (t.error?.let { "\n$it" } ?: "")
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -189,11 +272,20 @@ class MainActivity : Activity() {
                 !last.finished -> "Saving…"
                 last.error != null -> "Saved with a problem: ${last.error}"
                 else -> "Saved ${last.files} file${if (last.files == 1) "" else "s"} (${fmtSize(last.bytes)}) to ${last.folder}"
-            }
+            } + (lastVideo?.let { v -> when {
+                !v.finished -> "\nSaving the video…"
+                v.error != null -> "\nVideo: ${v.error}"
+                else -> "\nVideo saved to ${v.folder}"
+            } } ?: "")
         }
         modeBtn.text = if (Engine.recordAll) "Record: ALL TRACKS" else "Record: MAIN"
         modeBtn.alpha = if (t != null) 0.4f else 1f
         monBtn.text = if (Engine.monitorOn) "Monitor: ON" else "Monitor: OFF"
+        camBtn.text = if (cameraOn) "Camera: ON" else "Camera: OFF"
+        camBtn.background = pill(if (cameraOn) ember else dim, false)
+        camBtn.alpha = if (Engine.video != null) 0.4f else 1f
+        flipBtn.alpha = if (cameraOn && Engine.video == null) 1f else 0.4f
+        camera?.error?.let { if (cameraOn) source.text = it }
         monBtn.background = pill(if (Engine.monitorOn) ember else dim, false)
     }
 

@@ -19,8 +19,14 @@ object Engine {
         @Volatile var packets = 0L
         @Volatile var lost = 0L
         @Volatile var lastSeenMs = 0L
-        var lastFrame = -1L
+        @Volatile var copies = 0L          // second copies dropped (the SP-16's SEND TWICE is on)
+        @Volatile var recovered = 0L       // gaps filled by a second copy
         val peak = FloatArray(64)          // per channel, since the UI last read it
+        // [twice] reorder window: packets play in frame order; a missing frame waits up to kWindow packets for its
+        // second copy (SEND TWICE resends every packet 16 packets later), then counts as lost
+        var released = -1L                 // the last frame handed on (-1 = none yet)
+        val pending = HashMap<Long, ByteArray>()
+        val missed = HashSet<Long>()       // frames that went missing and are still waited for
     }
 
     val streams = ConcurrentHashMap<String, StreamInfo>()
@@ -29,6 +35,7 @@ object Engine {
     @Volatile var take: Take? = null; private set
     @Volatile var lastTake: Take? = null; private set
     @Volatile var recordAll = false
+    @Volatile var video: VideoTake? = null      // CAMERA: the film being made (its sound = the main mix)
     @Volatile var monitorOn = false; private set
     val monitor = Monitor()
     @Volatile private var running = false
@@ -104,6 +111,53 @@ object Engine {
             ?: mine.minBy { it.name }
     }
 
+    private const val kWindow = 24         // packets (~26 ms at 48 samples)
+
+    // network thread: a packet arrives; hand packets on in frame order (duplicates dropped, a gap waits for its copy)
+    internal var releaseHook: ((Long) -> Unit)? = null      // tests
+    internal fun arrive(st: StreamInfo, key: String, pk: Vban.Packet, buf: ByteArray, n: Int) {
+        val f = pk.frame
+        if (st.released < 0) { st.released = f - 1 }
+        var d = ((f - st.released) and 0xFFFFFFFFL).toInt()         // frames ahead of the last handed on (wraps)
+        if (d > 5000 || d < -200) {                                      // the sender restarted (a copy is never > kWindow behind): start over
+            st.pending.clear(); st.missed.clear(); st.released = f - 1; d = 1
+        }
+        if (d <= 0 || st.pending.containsKey(f)) { st.copies++; return }  // already handed on, or already waiting
+        if (st.missed.remove(f)) st.recovered++
+        if (d == 1) { release(st, key, pk, buf, n, true); st.released = f }
+        else {
+            st.pending[f] = buf.copyOf(n)
+            for (k in st.released + 1 until f) if (!st.pending.containsKey(k and 0xFFFFFFFFL)) st.missed.add(k and 0xFFFFFFFFL)
+        }
+        // hand on what is now in order; give up on a missing frame once kWindow newer packets are here
+        val tmp = Vban.Packet()
+        while (st.pending.isNotEmpty()) {
+            val next = (st.released + 1) and 0xFFFFFFFFL
+            val p = st.pending.remove(next)
+            if (p != null) { if (Vban.parse(p, p.size, tmp)) release(st, key, tmp, p, p.size, false); st.released = next; continue }
+            val newest = st.pending.keys.maxOf { ((it - st.released) and 0xFFFFFFFFL) }
+            if (newest <= kWindow) break
+            st.lost++; st.missed.remove(next); st.released = next              // lost for good: Take fills silence
+        }
+        if (st.missed.size > 256) st.missed.clear()
+    }
+
+    private fun release(st: StreamInfo, key: String, pk: Vban.Packet, b: ByteArray, n: Int, fresh: Boolean) {
+        releaseHook?.invoke(pk.frame)
+        val total = pk.samples * pk.channels
+        for (i in 0 until total) {
+            val c = i % pk.channels
+            if (c >= 64) continue
+            val v = Math.abs(Vban.sample24(b, Vban.HEADER, pk.type, i)) / 8388608f
+            if (v > st.peak[c]) st.peak[c] = v
+        }
+        if (key == mainKey) {
+            if (monitorOn) monitor.push(b, Vban.HEADER, pk.type, pk.channels, pk.samples, 0, minOf(1, pk.channels - 1))
+            video?.let { v -> v.audio(pk, b, if (fresh) v.now() else 0L) }
+        }
+        take?.offer(key, pk, b, n)
+    }
+
     private fun loop() {
         var lastPick = 0L
         while (running) {
@@ -140,22 +194,8 @@ object Engine {
                     st = StreamInfo(key, pk.name, ip, pk.channels, pk.rate); streams[key] = st
                     if (mainKey == null) mainKey = mainStream()?.key ?: key
                 }
-                if (st.lastFrame >= 0) {
-                    val gap = (pk.frame - st.lastFrame - 1) and 0xFFFFFFFFL
-                    if (gap in 1..63) st.lost += gap
-                }
-                st.lastFrame = pk.frame; st.packets++; st.lastSeenMs = now
-                val total = pk.samples * pk.channels
-                for (i in 0 until total) {
-                    val c = i % pk.channels
-                    if (c >= 64) continue
-                    val v = Math.abs(Vban.sample24(buf, Vban.HEADER, pk.type, i)) / 8388608f
-                    if (v > st.peak[c]) st.peak[c] = v
-                }
-                if (key == mainKey) {
-                    if (monitorOn) monitor.push(buf, Vban.HEADER, pk.type, pk.channels, pk.samples, 0, minOf(1, pk.channels - 1))
-                }
-                take?.offer(key, pk, buf, n)
+                st.packets++; st.lastSeenMs = now
+                arrive(st, key, pk, buf, n)
             }
           } catch (e: Exception) {
             if (running && wifi == net && e !is java.net.SocketException) error = "network: ${e.message}"
