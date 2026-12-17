@@ -134,7 +134,7 @@ static void runDevice (double realRate, int block, int burst, const char* label)
 // ppm, packets arriving in bursts of `burst` with up to jitterUs of random delay, the device pulling 128 frames;
 // after the steering settles, the output is fitted with the ideal sine (frequency found by search) and the residual is
 // what the receiver added (pitch wobble from the steering, converter noise, clicks), in dB below the tone.
-static double toneResidualDb (double ppm, int burst, double jitterUs)
+static double toneResidualDb (double ppm, int burst, double jitterUs, int devBurst = 1, double cushionMs = 10.0)
 {
     bridge::Stream s ("SP16-OUTS", "10.0.0.2", 8, 44100);
     const double sendRate = 44100.0 * (1.0 + ppm * 1e-6), outRate = 48000.0, f = 10000.0;
@@ -150,7 +150,7 @@ static double toneResidualDb (double ppm, int burst, double jitterUs)
     const double step = 2.0 * juce::MathConstants<double>::pi * f / 44100.0;
     for (int b = 0; b < (int) (26.0 * outRate / 128); ++b)
     {
-        t += 128.0 / outRate;
+        if (b % devBurst == 0) t += 128.0 * devBurst / outRate;        // the device takes devBurst blocks at once
         while (nextSend <= t)
         {   // the sender makes a packet every 48 samples of its clock; the network delivers it in bursts, jittered
             auto p = packet (48, 8, frame, phase, step);
@@ -168,7 +168,7 @@ static double toneResidualDb (double ppm, int burst, double jitterUs)
         clk = t;
         inFlight.erase (inFlight.begin(), inFlight.begin() + (long) k);
         std::fill (o.begin(), o.end(), 0.0f);
-        s.pull (out, 8, 128, outRate, 10.0);
+        s.pull (out, 8, 128, outRate, cushionMs);
         if (t > 22.0) { cap.insert (cap.end(), o.begin(), o.end()); pmin = std::min (pmin, (double) s.ratioPpm.load()); pmax = std::max (pmax, (double) s.ratioPpm.load());
                           for (int q = 0; q < 3; ++q) { const double v = q == 0 ? s.steerRaw.load() : q == 1 ? s.steerAvg.load() : s.steerSmooth.load(); emin[q] = std::min (emin[q], v); emax[q] = std::max (emax[q], v); } }
     }
@@ -530,10 +530,11 @@ int main()
     {   // [steer] the steering adds no audible pitch wobble (after SPante's clock_correction_adds_no_audible_modulation)
         if (std::getenv ("STEER_DEBUG")) std::printf ("   baseline 0 ppm steady: %.1f dB; 0 ppm bursts 8: %.1f dB\n", toneResidualDb (0.0, 1, 0.0), toneResidualDb (0.0, 8, 0.0));
         const double steady = toneResidualDb (250.0, 1, 0.0), bursty = toneResidualDb (250.0, 8, 0.0), jitter = toneResidualDb (250.0, 8, 2000.0);
-        char b[220];
-        std::snprintf (b, sizeof b, "steering: a 10 kHz tone through the receiver, 250 ppm apart: residual %.1f dB steady, %.1f dB in bursts of 8, %.1f dB with 2 ms jitter",
-                       steady, bursty, jitter);
-        check (steady < -70.0 && bursty < -70.0 && jitter < -60.0, b);
+        const double device = toneResidualDb (250.0, 8, 2000.0, 4, 20.0);
+        char b[260];
+        std::snprintf (b, sizeof b, "steering: a 10 kHz tone through the receiver, 250 ppm apart: residual %.1f dB steady, %.1f dB in bursts of 8, %.1f dB with 2 ms jitter, %.1f dB with the device taking 4 blocks at once too",
+                       steady, bursty, jitter, device);
+        check (steady < -70.0 && bursty < -70.0 && jitter < -60.0 && device < -60.0, b);
     }
     {   // [adaptive] the cushion grows on a pause the stream plays on from, and on a late packet; a sender that stops
         // doesn't count; it is bounded and kept for the session

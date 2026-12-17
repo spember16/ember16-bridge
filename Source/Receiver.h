@@ -283,11 +283,24 @@ public:
         // the buffer on the sender's average schedule (a smooth line through the packets' arrivals) rather than the
         // queue at this instant, which jumps with every bunch of packets
         double errNow = ((double) (ready - lag) - target) * 1000.0 / inRate;
+        // the reading side the same way: devices (and the EMBERLINE driver's 10 ms clock) take blocks in bunches, so
+        // where the reader is at this instant jumps too. devAhead = how many output frames this device has taken
+        // beyond its own average schedule (mean of taken - outRate * t, ~1 s); the read position is counted back by it.
+        const double tNow = steerNow();
+        {
+            const double eDev = outTaken - outRate * tNow;
+            if (std::isnan (devAnchor) || std::abs (eDev - devAnchor) > outRate * 0.5 || std::abs (outRate - devAnchorRate) > 1.0)
+            { devAnchor = eDev; devAnchorRate = outRate; }
+            else devAnchor += (eDev - devAnchor) * (1.0 - std::exp (-(double) n / outRate));
+        }
+        const double devAhead = outTaken - (devAnchor + outRate * tNow);
+        outTaken += n;
+        const double rposEff = (double) rpos - devAhead * (double) inRate / outRate;
         if (const double anchor = arrivalAnchor.load(); ! std::isnan (anchor))
         {   // trusted only while it agrees with the queue within 30 ms (a stalled thread, a machine that slept: the queue).
             // Its LEVEL is pinned to the queue's long-run average (30 s), so the target still means the average buffer;
             // only its moment-to-moment shape replaces the queue's jumps
-            const double sched = (anchor + (double) inRate * steerNow() - (double) rpos - (double) lag - target) * 1000.0 / inRate;
+            const double sched = (anchor + (double) inRate * tNow - rposEff - (double) lag - target) * 1000.0 / inRate;
             if (std::abs (sched - errNow) < 30.0)
             {
                 schedOffset = steerFresh ? errNow - sched : schedOffset + ((errNow - sched) - schedOffset) * (1.0 - std::exp (-blockSec / 30.0));
@@ -406,6 +419,7 @@ private:
     bool steerFresh = true;
     double anchorMean = std::numeric_limits<double>::quiet_NaN();                 // [steer] network thread
     double schedOffset = 0.0;                                                     // [steer] audio thread
+    double outTaken = 0.0, devAnchor = std::numeric_limits<double>::quiet_NaN(), devAnchorRate = 0.0;   // [steer] audio thread
     static constexpr int kAvgN = 1024;                                      // [steer] 100 ms of blocks (>= 0.1 ms each)
     struct AvgItem { double e = 0.0, dt = 0.0; };
     AvgItem avgQ[kAvgN];
