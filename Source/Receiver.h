@@ -89,10 +89,15 @@ inline bool parseSap (const uint8_t* p, int n, SdpInfo& out)
 }
 
 // one incoming stream: network thread push(), audio thread pull()
+// [spante] flows of one SPante session share one RTP time base: every flow's first packet is placed against it, so
+// tracks 1-8, 9-16 and the mixes stay sample-aligned even when one flow's first packet arrives later
+struct SharedTimeline { std::atomic<bool> set { false }; std::atomic<uint32_t> base { 0 }; };
+
 class Stream
 {
 public:
-    Stream (const juce::String& n, const juce::String& ip, int ch, int rate) : name (n), from (ip), channels (ch), inRate (rate)
+    Stream (const juce::String& n, const juce::String& ip, int ch, int rate, bool monoTracks = false)
+        : name (n), from (ip), channels (ch), inRate (rate), mono (monoTracks)
     {
         ring.assign ((size_t) kCap * (size_t) ch, 0.0f);
         fifo = std::make_unique<juce::AbstractFifo> (kCap);
@@ -104,6 +109,7 @@ public:
     }
     const juce::String name, from;
     const int channels, inRate;
+    const bool mono;                          // [spante] every channel is its own (mono) track; else stereo pairs
     std::atomic<int> outFirst { 0 };          // first output channel (0-based) this stream plays on
     std::atomic<bool> enabled { true };
     // [routing] per stereo pair (one SP-16 track, or one output pair): the output channel its left side plays on
@@ -112,7 +118,12 @@ public:
     std::atomic<int> pairOut[kPairs];
     std::atomic<bool> pairMono[kPairs];
     std::atomic<float> pairGain[kPairs];
-    int pairs() const { return juce::jmin (kPairs, (channels + 1) / 2); }
+    int pairs() const { return juce::jmin (kPairs, mono ? channels : (channels + 1) / 2); }
+    // the source channels of pad p: a stereo pair (L, R), a mono track (c, c), or a lone last channel of a stereo stream
+    int chL (int p) const { return mono ? p : 2 * p; }
+    int chR (int p) const { return mono ? p : juce::jmin (channels - 1, 2 * p + 1); }
+    bool singleOut (int p) const { return ! mono && 2 * p + 1 >= channels; }   // only ever one output (no pair)
+    std::shared_ptr<SharedTimeline> timeline; // [spante] set before the stream is visible
     int pairDest (int p) const { const int v = pairOut[p].load(); return v == kFollow ? outFirst.load() + 2 * p : v; }
     // [record] where this stream's take goes: the raw input samples (inRate, before resampling), so the files are the
     // SP-16's own audio. The receiver moves recPending to recNow at one block start for every stream (aligned takes).
@@ -171,6 +182,12 @@ public:
     void pushRtp (uint32_t ts, const uint8_t* payload, int samples)
     {
         if (samples <= 0) return;
+        if (! haveTs && timeline != nullptr)
+        {   // [spante] the session's common origin: this flow's first sample lands at its true offset from it
+            bool expected = false;
+            if (timeline->set.compare_exchange_strong (expected, true)) timeline->base.store (ts);
+            rtpPos = (juce::int64) (int32_t) (ts - timeline->base.load());
+        }
         if (haveTs)
         {
             const int32_t d = (int32_t) (ts - nextTs);                      // wraps cleanly
@@ -276,12 +293,12 @@ public:
         for (int p = 0; p < pairs(); ++p)
         {
             const float g = pairGain[p].load();
-            const int d = pairDest (p), l = 2 * p, r = juce::jmin (channels - 1, 2 * p + 1);
+            const int d = pairDest (p), l = chL (p), r = chR (p);
             if (g <= 0.0f || d < 0) continue;
             const float* L = scratchOut[(size_t) l].data();
             const float* R = scratchOut[(size_t) r].data();
-            if (pairMono[p].load() || l == r)
-            {
+            if (pairMono[p].load() || singleOut (p))
+            {   // one output: a stereo pair folded (L + R) / 2, or a single channel as it is
                 const float k = l == r ? g : 0.5f * g;
                 if (d < nOutCh && out[d] != nullptr) for (int i = 0; i < n; ++i) out[d][i] += k * (L[i] + (l == r ? 0.0f : R[i]));
             }
@@ -357,6 +374,32 @@ private:
     }
 };
 
+// [spante] DriftOS's network audio (hdslave/SPante docs/link.md): L24 / 48 kHz, 1 ms (48-frame) packets, one flow per
+// UDP port, every flow on one timestamp and sequence. Two layouts, told apart by the payload type (a session uses one on
+// every flow): PT 96 = 16 mono tracks (+ the optional 6-ch mixes), PT 97 = 16 stereo tracks on four flows + 8-ch mixes
+// with the dry input (40 ch; the Bridge asks for it with STEREO, an older unit just sends PT 96).
+// ssrcXor: the flow's SSRC = the 5004 flow's SSRC ^ this. name nullptr = the port is not used in that layout.
+struct SpanteFlow { int port; const char* name; int channels; bool mono; uint32_t ssrcXor; };
+constexpr int kSpantePorts = 5, kSpantePtMono = 96, kSpantePtStereo = 97, kSpantePtNative = 98;   // 98 = stereo at 44.1 kHz (DriftNet 0.5.0)
+constexpr SpanteFlow kSpanteMono[kSpantePorts] = {
+    { 5004, "DRIFTOS-T01-08", 8, true, 0 },             // tracks 1-8 (leads: its first packet starts a session)
+    { 5006, "DRIFTOS-T09-16", 8, true, 0x80000000u },   // tracks 9-16
+    { 5008, "DRIFTOS-MIXES", 6, false, 0x40000000u },   // master L/R, FX return L/R, phones L/R (optional, BUSES)
+    { 5010, nullptr, 0, false, 0 },
+    { 5012, nullptr, 0, false, 0 },
+};
+constexpr SpanteFlow kSpanteStereo[kSpantePorts] = {
+    { 5004, "DRIFTOS-T01-04", 8, false, 0 },            // tracks 1-4: L1 R1 .. L4 R4 (leads)
+    { 5006, "DRIFTOS-T05-08", 8, false, 0x80000000u },  // tracks 5-8
+    { 5008, "DRIFTOS-MIXES", 8, false, 0x40000000u },   // master, FX return, phones, dry input (each L/R)
+    { 5010, "DRIFTOS-T09-12", 8, false, 0x20000000u },  // tracks 9-12
+    { 5012, "DRIFTOS-T13-16", 8, false, 0xa0000000u },  // tracks 13-16
+};
+inline const SpanteFlow* spanteLayout (int pt) { return pt == kSpantePtStereo || pt == kSpantePtNative ? kSpanteStereo : kSpanteMono; }
+inline int spanteRate (int pt) { return pt == kSpantePtNative ? 44100 : 48000; }   // the RTP clock: 48 kHz, or the engine's own 44.1
+constexpr int kSpanteRate = 48000, kSpanteFrames = 48;
+inline bool isSpanteName (const juce::String& n) { return n.startsWith ("DRIFTOS-"); }
+
 // listens on the VBAN port and keeps one Stream per (sender, name); the audio side reads a snapshot
 class Receiver final : private juce::Thread
 {
@@ -369,7 +412,36 @@ public:
         if (bound) startThread (juce::Thread::Priority::high);
         rtp.start(); sap.start();
     }
-    ~Receiver() override { rtp.stop(); sap.stop(); signalThreadShouldExit(); socket.shutdown(); stopThread (2000); }
+    ~Receiver() override
+    {
+        rtp.stop(); sap.stop();
+        for (auto& l : spanteRx) l->stop();
+        signalThreadShouldExit(); socket.shutdown(); stopThread (2000);
+    }
+
+    // [spante] UI thread: take DriftOS audio from this address ("" = none). The media ports are bound here, before the
+    // handshake asks the unit to send. Changing the unit drops the old session's streams.
+    void setSpanteSource (const juce::String& ip)
+    {
+        if (ip.isNotEmpty() && spanteRx.empty())
+            for (int k = 1; k < kSpantePorts; ++k)
+            {
+                spanteRx.push_back (std::make_unique<Listener> (*this, kSpanteMono[k].port, false, k));
+                spanteRx.back()->start();
+            }
+        const std::lock_guard<std::mutex> g (lock);
+        if (ip == spanteIp) return;
+        spanteIp = ip;
+        dropSpanteLocked();
+    }
+    // the DriftOS media ports that could not be bound (another app has them), for a notice
+    juce::String spantePortsBusy() const
+    {
+        juce::StringArray b;
+        if (! rtp.bound) b.add (juce::String (kSpanteMono[0].port));
+        for (auto& l : spanteRx) if (! l->bound) b.add (juce::String (l->port));
+        return b.joinIntoString (", ");
+    }
     bool rtpListening() const { return rtp.bound; }
     bool listening() const { return bound; }
     int port() const { return udpPort; }
@@ -459,8 +531,9 @@ private:
     std::map<uint32_t, SdpInfo> known;                                            // under `lock`
     struct Listener final : juce::Thread
     {
-        Listener (Receiver& r, int p, bool isSap) : juce::Thread (isSap ? "sap rx" : "rtp rx"), owner (r), port (p), sapMode (isSap) {}
-        Receiver& owner; const int port; const bool sapMode; bool bound = false;
+        Listener (Receiver& r, int p, bool isSap, int spanteFlow = -1)
+            : juce::Thread (isSap ? "sap rx" : "rtp rx"), owner (r), port (p), sapMode (isSap), flow (spanteFlow) {}
+        Receiver& owner; const int port; const bool sapMode; const int flow; bool bound = false;
         juce::DatagramSocket sock { false };
         void start()
         {
@@ -480,6 +553,7 @@ private:
                 const int n = sock.read (buf, (int) sizeof buf, false, ip, from);
                 if (n <= 0) continue;
                 if (sapMode) owner.onSap (buf, n);
+                else if (flow > 0) owner.onSpante (flow, buf, n, ip);
                 else owner.onRtp (buf, n, ip);
             }
         }
@@ -496,7 +570,8 @@ private:
     }
     void onRtp (const uint8_t* p, int n, const juce::String& ip)
     {
-        if (n < 12 || (p[0] >> 6) != 2 || (p[1] & 0x7f) != 96) return;
+        const int pt = n >= 2 ? p[1] & 0x7f : 0;                                 // 96; 97 = SPante's stereo layout only
+        if (n < 12 || (p[0] >> 6) != 2 || (pt != 96 && pt != kSpantePtStereo && pt != kSpantePtNative)) return;
         const int cc = p[0] & 0x0f, ext = (p[0] >> 4) & 1;
         int off = 12 + cc * 4;
         if (ext && off + 4 <= n) off += 4 + 4 * (p[off + 2] << 8 | p[off + 3]);
@@ -506,7 +581,12 @@ private:
         {
             const std::lock_guard<std::mutex> g (lock);
             const auto it = known.find (ssrc);
-            if (it == known.end()) return;                                   // not announced (yet)
+            if (it == known.end())
+            {   // not announced: from the selected DriftOS unit it is SPante's first flow (5004), else ignored
+                if (spanteIp.isNotEmpty() && ip == spanteIp) { onSpanteLocked (0, p, n, ip); }
+                return;
+            }
+            if (pt != 96) return;
             seen[ip] = juce::Time::getMillisecondCounter();
             if (onlyFrom.isNotEmpty() && ip != onlyFrom) return;
             const auto& info = it->second;
@@ -562,6 +642,76 @@ private:
         return dcRate;
     }
     Listener rtp, sap;
+    // [spante] under `lock`: the selected unit, the session (flow 1's SSRC) and its common timeline
+    std::vector<std::unique_ptr<Listener>> spanteRx;
+    juce::String spanteIp;
+    bool spanteOn = false; uint32_t spanteSsrc = 0; int spantePt = kSpantePtMono;
+    std::shared_ptr<SharedTimeline> spanteTimeline;
+    void dropSpanteLocked()
+    {
+        const auto before = list.size();
+        list.erase (std::remove_if (list.begin(), list.end(), [] (const std::shared_ptr<Stream>& x) { return isSpanteName (x->name); }), list.end());
+        if (list.size() != before) ++version;
+        spanteOn = false; spanteTimeline.reset();
+    }
+    void onSpante (int flow, const uint8_t* p, int n, const juce::String& ip)
+    {
+        const std::lock_guard<std::mutex> g (lock);
+        onSpanteLocked (flow, p, n, ip);
+    }
+    void onSpanteLocked (int flow, const uint8_t* p, int n, const juce::String& ip)
+    {
+        const int pt = p[1] & 0x7f;
+        if (ip != spanteIp || n < 12 || (p[0] >> 6) != 2 || (pt != kSpantePtMono && pt != kSpantePtStereo && pt != kSpantePtNative)) return;
+        const int cc = p[0] & 0x0f, ext = (p[0] >> 4) & 1;
+        int off = 12 + cc * 4;
+        if (ext && off + 4 <= n) off += 4 + 4 * (p[off + 2] << 8 | p[off + 3]);
+        if (off >= n) return;
+        const int bytes = n - off;
+        const uint32_t ts = (uint32_t) p[4] << 24 | (uint32_t) p[5] << 16 | (uint32_t) p[6] << 8 | p[7];
+        const uint32_t ssrc = (uint32_t) p[8] << 24 | (uint32_t) p[9] << 16 | (uint32_t) p[10] << 8 | p[11];
+        seen[ip] = juce::Time::getMillisecondCounter();
+        if (onlyFrom.isNotEmpty() && ip != onlyFrom) return;
+        if (flow == 0)
+        {
+            if (! spanteOn || ssrc != spanteSsrc || pt != spantePt)
+            {   // a new session (first packet, or the unit restarted the stream / changed layout): every flow starts
+                // again on a new timeline
+                dropSpanteLocked();
+                spanteOn = true; spanteSsrc = ssrc; spantePt = pt; spanteTimeline = std::make_shared<SharedTimeline>();
+            }
+        }
+        else if (! spanteOn || pt != spantePt) return;                           // flow 1 leads: wait for it
+        const auto* layout = spanteLayout (spantePt);
+        const auto& def = layout[flow];
+        if (def.name == nullptr) return;                                         // not a port of this layout
+        if (flow != 0 && ssrc != (spanteSsrc ^ def.ssrcXor)) return;            // another session's packet
+        int ch = def.channels;
+        if (bytes % (3 * ch) != 0)
+        {   // a layout we do not know: 48-frame packets tell the channel count
+            if (bytes % (3 * kSpanteFrames) != 0) return;
+            ch = bytes / (3 * kSpanteFrames);
+        }
+        std::shared_ptr<Stream> s, lead;
+        for (auto& x : list)
+        {
+            if (x->name == def.name) s = x;
+            if (x->name == layout[0].name) lead = x;
+        }
+        if (s == nullptr || s->channels != ch)
+        {
+            auto ns = std::make_shared<Stream> (def.name, ip, ch, spanteRate (spantePt), def.mono && ch > 0);
+            ns->timeline = spanteTimeline;
+            if (flow != 0 && lead != nullptr) { ns->leader = lead.get(); ns->leaderHold = lead; }   // one clock: flow 1's
+            int first = 0;
+            for (auto& x : list) if (x != s) first = juce::jmax (first, x->outFirst.load() + 2 * x->pairs());
+            ns->outFirst.store (s != nullptr ? s->outFirst.load() : first);
+            if (s != nullptr) std::replace (list.begin(), list.end(), s, ns); else list.push_back (ns);
+            ++version;
+            s = ns;
+        }
+        s->pushRtp (ts, p + off, bytes / (3 * s->channels));
+    }
     int udpPort;
     bool bound = false;
     juce::DatagramSocket socket { false };

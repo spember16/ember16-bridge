@@ -7,6 +7,7 @@
 #include <set>
 #include "Receiver.h"
 #include "Recorder.h"
+#include "Spante.h"
 
 namespace ui
 {
@@ -178,11 +179,27 @@ inline void smButtons (juce::Graphics& g, juce::Rectangle<int> sR, juce::Rectang
     one (mR, "M", mute, warn, bg);
 }
 
+// a row's name: SP16-T01-04 -> "T01-04", DRIFTOS-T09-16 / -T09-12 -> "TRACKS 9-16" / "TRACKS 9-12", DRIFTOS-MIXES -> "MIXES"
+inline juce::String rowName (const juce::String& stream)
+{
+    if (stream.startsWith ("SP16-")) return stream.substring (5);
+    if (stream.startsWith ("DRIFTOS-T") && stream.length() >= 14)
+        return "TRACKS " + juce::String (stream.substring (9, 11).getIntValue()) + "-" + juce::String (stream.substring (12, 14).getIntValue());
+    return stream.fromFirstOccurrenceOf ("-", false, false);
+}
+// the first track number of a track row (SP16-T05-08 -> 5, DRIFTOS-T09-16 -> 9), else 0
+inline int firstTrack (const juce::String& stream)
+{
+    if (stream.startsWith ("SP16-T") && stream.length() >= 8) return stream.substring (6, 8).getIntValue();
+    if (stream.startsWith ("DRIFTOS-T") && stream.length() >= 11) return stream.substring (9, 11).getIntValue();
+    return 0;
+}
+
 inline juce::String routeText (const bridge::Stream& s, int p)
 {
     const int d = s.pairDest (p);
     if (d < 0 || ! s.enabled.load()) return "off";
-    if (s.pairMono[p].load() || 2 * p + 1 >= s.channels) return ui::u8 (ui::kArrow) + juce::String (d + 1) + " mono";
+    if (s.pairMono[p].load() || s.singleOut (p)) return ui::u8 (ui::kArrow) + juce::String (d + 1) + (s.mono ? juce::String() : juce::String (" mono"));
     return ui::u8 (ui::kArrow) + juce::String (d + 1) + ui::u8 (ui::kDash) + juce::String (d + 2);
 }
 
@@ -200,7 +217,7 @@ public:
     juce::String key;
     void tick()
     {
-        const float a = s->takePeak (2 * pair), b = 2 * pair + 1 < s->channels ? s->takePeak (2 * pair + 1) : a;
+        const float a = s->takePeak (s->chL (pair)), b = s->chR (pair) != s->chL (pair) ? s->takePeak (s->chR (pair)) : a;
         lv[0] = std::max (a, lv[0] * 0.86f); lv[1] = std::max (b, lv[1] * 0.86f);
         repaint();
     }
@@ -286,7 +303,7 @@ public:
     {
         using namespace ui;
         g.setFont (spaced (cond (12.5f), 0.08f)); g.setColour (s->enabled.load() ? muted : dim);
-        g.drawText (s->name.fromFirstOccurrenceOf ("SP16-", false, false) + (s->enabled.load() ? "" : "  OFF"), 0, 26, getWidth(), 18, juce::Justification::centredLeft);
+        g.drawText (rowName (s->name) + (s->enabled.load() ? "" : "  OFF"), 0, 26, getWidth(), 18, juce::Justification::centredLeft);
     }
     std::shared_ptr<bridge::Stream> s;
 private:
@@ -377,7 +394,9 @@ public:
             {
                 juce::String lbl;
                 if (outs) lbl = p == 0 ? juce::String ("MAIN") : "OUT " + juce::String (2 * p + 1) + ui::u8 (ui::kDash) + juce::String (2 * p + 2);
-                else if (s->name.startsWith ("SP16-T")) lbl = juce::String (s->name.substring (6, 8).getIntValue() + p);
+                else if (s->name == "SP16-BUSES") lbl = p == 0 ? juce::String ("FX RETURN") : p == 1 ? juce::String ("PHONES") : juce::String ("INPUT");   // EMBER16 1.x
+                else if (s->name == "DRIFTOS-MIXES") lbl = p == 0 ? juce::String ("MASTER") : p == 1 ? juce::String ("FX RETURN") : p == 2 ? juce::String ("PHONES") : juce::String ("INPUT");
+                else if (firstTrack (s->name) > 0) lbl = juce::String (firstTrack (s->name) + p);
                 else lbl = juce::String (p + 1);
                 pads.push_back (std::make_unique<Pad> (host, s, p, lbl, outs));
                 addAndMakeVisible (*pads.back());
@@ -455,7 +474,7 @@ public:
         const juce::String titles[3] = { "On the SP-16, open UTILITY > NETWORK AUDIO", "Pick this computer in SEND TO", "Choose where it plays" };
         const juce::String notes[3] = { "Set SEND to TRACKS (16 tracks + master) or OUTPUTS (the 8 outputs).",
                                         "It shows as " + juce::SystemStats::getComputerName().toUpperCase() + " (BRIDGE). The pads light up as soon as audio arrives.",
-                                        "Pick an audio device on the left: your interface, or a virtual cable for your DAW." };
+                                        "Pick an audio device on the left: your interface, or a virtual cable for your DAW. DriftOS: pick it at the top right." };
         for (int i = 0; i < 3; ++i)
         {
             const auto r = juce::Rectangle<float> ((float) x, (float) y, (float) w, 58.0f);
@@ -510,6 +529,9 @@ public:
         std::unique_ptr<juce::XmlElement> saved (f.getXmlValue ("audioDevice"));   // the saved device, all its outputs on
         const auto err = devices.initialise (0, 2, saved.get(), true);
         if (err.isNotEmpty()) deviceError = err;
+       #if JUCE_MAC
+        if (saved == nullptr) useEmberlineDevice();                               // first run: the EMBERLINE device if installed
+       #endif
         enableAllOutputs();
         devices.addAudioCallback (this);
         devices.addChangeListener (this);
@@ -542,14 +564,15 @@ public:
         addChildComponent (folderBtn); folderBtn.setVisible (recEnable.getToggleState());
 
         recBtn.onClick = [this] { if (take) stopRecording(); else startRecording(); };
-        recBtn.setTooltip ("Record every track and the master to WAV files (the SP-16's own 44.1 kHz, 24-bit), one folder per take");
+        recBtn.setTooltip ("Record every track and the master to WAV files (the SP-16's own rate, 24-bit), one folder per take");
         addChildComponent (recBtn); recBtn.setVisible (recEnable.getToggleState());
 
         sourceBox.getProperties().set ("plain", true);
         sourceBox.onChange = [this] { pickSource(); };
-        sourceBox.setTooltip ("Which SP-16 to play: any, or one by its address");
+        sourceBox.setTooltip ("Which SP-16 to play: any EMBER16, one by its address, or a DriftOS unit (picking it starts its audio)");
         addAndMakeVisible (sourceBox);
         rx.setOnlyFrom (f.getValue ("onlyFrom", {}));
+        if (f.getBoolValue ("driftos")) { rx.setSpanteSource (rx.getOnlyFrom()); spante.choose (rx.getOnlyFrom()); }   // your last pick
 
         streamsView.onChange = [this] { saveRouting(); };
         view.setViewedComponent (&streamsView, false); view.setScrollBarsShown (true, false);
@@ -576,7 +599,7 @@ public:
     void routeMenu (std::shared_ptr<bridge::Stream> s, int pair, juce::Component& near) override
     {
         const juce::String key = s->name + "/" + juce::String (pair);
-        const bool mono = s->pairMono[pair].load() || 2 * pair + 1 >= s->channels;
+        const bool mono = s->pairMono[pair].load() || s->singleOut (pair);
         const int n = juce::jmax (2, outputCount()), cur = s->pairDest (pair);
         juce::PopupMenu m, outs;
         m.addSectionHeader (bridge::pairName (s->name, pair).toUpperCase() + "  " + ui::u8 (ui::kDot) + "  " + s->name);
@@ -585,7 +608,7 @@ public:
         m.addSubMenu ("Play on", outs);
         m.addItem (2, "Not played (off)", true, cur < 0);
         m.addSeparator();
-        if (2 * pair + 1 < s->channels) m.addItem (3, "Mono (fold L + R)", true, s->pairMono[pair].load());
+        if (! s->singleOut (pair)) m.addItem (3, s->mono ? "One output only" : "Mono (fold L + R)", true, s->pairMono[pair].load());
         m.addItem (4, "Mute", true, isMuted (key));
         m.addItem (5, "Solo", true, isSolo (key));
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&near), [this, s, pair, key] (int r)
@@ -716,6 +739,7 @@ private:
     Settings settings;
     juce::AudioDeviceManager devices;
     bridge::Receiver rx;
+    bridge::SpanteControl spante;             // [spante] DriftOS units: find, start, keep alive
     juce::ComboBox typeBox, deviceBox, rateBox, bufferBox, sourceBox;
     juce::Slider latency;
     juce::ToggleButton recEnable;
@@ -739,6 +763,7 @@ private:
     int driftPpm = 0, lostTotal = 0, gapsTotal = 0, gapsRecent = 0, streamsOn = 0, streamsAll = 0, ticks = 0, sourceTextW = 120;
     std::vector<std::pair<double, int>> gapHistory;
     juce::StringArray sourceIps;
+    std::vector<bool> sourceDrift;            // per sourceIps entry: a DriftOS unit (SPante) rather than EMBER16
 
     int outputCount() const
     {
@@ -747,6 +772,19 @@ private:
     }
 
     // -- devices
+    // Mac: the EMBERLINE device (mac/driver, 40 ch loopback for DAWs) as the output, when it is installed
+    void useEmberlineDevice()
+    {
+        if (auto* t = devices.getCurrentDeviceTypeObject())
+            for (auto& n : t->getDeviceNames (false))
+                if (n == "EMBERLINE")
+                {
+                    auto s = devices.getAudioDeviceSetup();
+                    s.outputDeviceName = n; s.inputDeviceName = {};
+                    devices.setAudioDeviceSetup (s, true);
+                    return;
+                }
+    }
     void enableAllOutputs()
     {
         auto* d = devices.getCurrentAudioDevice();
@@ -796,16 +834,25 @@ private:
     void refreshSources()
     {
         const auto only = rx.getOnlyFrom();
-        juce::StringArray ips;
-        for (auto& sender : rx.senders()) ips.add (sender.first);
-        if (only.isNotEmpty()) ips.addIfNotAlreadyThere (only);
-        ips.sort (true);
-        if (ips == sourceIps && sourceBox.getNumItems() > 0) return;
-        sourceIps = ips;
+        const auto drift = spante.chosen();
+        juce::StringArray ips, driftIps;
+        for (auto& u : spante.units()) driftIps.addIfNotAlreadyThere (u.ip);
+        if (drift.isNotEmpty()) driftIps.addIfNotAlreadyThere (drift);
+        for (auto& sender : rx.senders()) if (! driftIps.contains (sender.first)) ips.addIfNotAlreadyThere (sender.first);
+        if (only.isNotEmpty() && drift.isEmpty()) ips.addIfNotAlreadyThere (only);
+        ips.sort (true); driftIps.sort (true);
+        juce::StringArray all (ips); all.addArray (driftIps);
+        std::vector<bool> kinds ((size_t) ips.size(), false);
+        kinds.resize ((size_t) all.size(), true);
+        if (all == sourceIps && kinds == sourceDrift && sourceBox.getNumItems() > 0) return;
+        sourceIps = all; sourceDrift = kinds;
         sourceBox.clear (juce::dontSendNotification);
         sourceBox.addItem ("any SP-16", 1);
-        for (int i = 0; i < ips.size(); ++i) sourceBox.addItem ("SP-16  " + ips[i], 2 + i);
-        sourceBox.setSelectedId (only.isEmpty() ? 1 : 2 + ips.indexOf (only), juce::dontSendNotification);
+        for (int i = 0; i < all.size(); ++i) sourceBox.addItem ((kinds[(size_t) i] ? "DriftOS  " : "SP-16  ") + all[i], 2 + i);
+        int sel = 1;
+        for (int i = 0; i < all.size(); ++i)
+            if (drift.isNotEmpty() ? (kinds[(size_t) i] && all[i] == drift) : (! kinds[(size_t) i] && all[i] == only)) sel = 2 + i;
+        sourceBox.setSelectedId (sel, juce::dontSendNotification);
         sourceTextW = (int) ui::width (ui::bodySemi (13.5f), sourceBox.getText());
         repaint (0, 0, getWidth(), 64);
     }
@@ -813,8 +860,13 @@ private:
     {
         const int id = sourceBox.getSelectedId();
         const auto ip = id >= 2 ? sourceIps[id - 2] : juce::String();
+        const bool drift = id >= 2 && (size_t) (id - 2) < sourceDrift.size() && sourceDrift[(size_t) (id - 2)];
+        // [spante] a DriftOS unit only sends on request: picking it selects it (and reserves it); anything else releases it
+        rx.setSpanteSource (drift ? ip : juce::String());
+        spante.choose (drift ? ip : juce::String());
         rx.setOnlyFrom (ip);
         settings.f().setValue ("onlyFrom", ip);
+        settings.f().setValue ("driftos", drift);
         sourceTextW = (int) ui::width (ui::bodySemi (13.5f), sourceBox.getText());
         repaint (0, 0, getWidth(), 64);
     }
@@ -827,6 +879,10 @@ private:
         // EMBER16's SP16-BUSES (FX return, phones, dry input): after the 16 tracks (outputs 35-40), off until routed
         else if (s.name == "SP16-BUSES") { s.outFirst.store (34); for (int p = 0; p < 3; ++p) s.pairOut[p].store (-1); }
         else if (s.name.startsWith ("SP16-T") && s.name.substring (6, 8).getIntValue() > 0) s.outFirst.store (2 * s.name.substring (6, 8).getIntValue());
+        // [spante] DriftOS, the same order: master on 1-2 (FX return, phones and the dry input off: one mix at a time),
+        // track n on 2n+1 .. 2n+2
+        else if (s.name == "DRIFTOS-MIXES") { s.outFirst.store (0); for (int p = 1; p < 4; ++p) s.pairOut[p].store (-1); }
+        else if (s.name.startsWith ("DRIFTOS-T") && firstTrack (s.name) > 0) s.outFirst.store (2 * firstTrack (s.name));
         std::unique_ptr<juce::XmlElement> x (settings.f().getXmlValue ("routing"));
         if (x == nullptr) return;
         for (auto* e : x->getChildWithTagNameIterator ("stream"))
@@ -953,6 +1009,28 @@ private:
         if (recBtn.recording) recBtn.repaint();
         if (ticks % 12 == 1) health();
     }
+    // [latency] every ~2 s: what each part of the chain adds right now (the measured receive buffer, not the slider),
+    // so the SP-16 -> app delay can be read without an audio interface. Written to <app data>/EMBERLINE Bridge/latency.log
+    void writeLatencyLog()
+    {
+        auto* d = devices.getCurrentAudioDevice();
+        if (d == nullptr) return;
+        const double sr = juce::jmax (1.0, d->getCurrentSampleRate());
+        const int buf = d->getCurrentBufferSizeSamples(), outLat = d->getOutputLatencyInSamples();
+        juce::String line = juce::Time::getCurrentTime().formatted ("%H:%M:%S") + "  device \"" + d->getName() + "\" "
+            + juce::String ((int) sr) + " Hz, buffer " + juce::String (buf) + " (" + juce::String (buf * 1000.0 / sr, 2)
+            + " ms), reported out latency " + juce::String (outLat * 1000.0 / sr, 2) + " ms, receive target "
+            + juce::String (latency.getValue(), 1) + " ms";
+        for (auto& s : shown)
+            if (s->alive())
+                line << "\n    " << s->name << " (" << s->from << ", " << s->inRate << " Hz): buffer now "
+                     << juce::String (s->fillMs.load(), 2) << " ms, drift " << juce::String (s->ratioPpm.load(), 0)
+                     << " ppm, gaps " << s->underruns.load() << ", lost " << s->lost.load();
+        auto f = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("EMBERLINE Bridge").getChildFile ("latency.log");
+        f.getParentDirectory().createDirectory();
+        if (f.getSize() > 2000000) f.deleteFile();
+        f.appendText (line + "\n", false, false, "\n");
+    }
     void health()
     {
         const double now = juce::Time::getMillisecondCounterHiRes() * 0.001;
@@ -966,6 +1044,7 @@ private:
             if (s->enabled.load()) ++streamsOn;
         }
         if (anyAlive || shown.empty()) lastAliveAt = now;
+        if (ticks % 48 == 1) writeLatencyLog();
         gapHistory.push_back ({ now, gapsTotal });
         while (! gapHistory.empty() && now - gapHistory.front().first > 10.0) gapHistory.erase (gapHistory.begin());
         gapsRecent = gapHistory.empty() ? 0 : gapsTotal - gapHistory.front().second;
@@ -975,6 +1054,10 @@ private:
         juce::String w;
         if (! rx.listening()) w = "Port " + juce::String (rx.port()) + " is busy: another VBAN app (Voicemeeter, VB-Audio Matrix) is listening on this computer. Close its VBAN input, or use that app instead.";
         else if (devices.getCurrentAudioDevice() == nullptr) w = "No audio device. Pick one on the left." + (deviceError.isNotEmpty() ? " (" + deviceError + ")" : juce::String());
+        else if (spante.chosen().isNotEmpty() && ! spante.listening()) w = "Can't reach DriftOS units: port 52167 is in use on this computer (is DriftNet open?). Quit it, then pick the unit again.";
+        else if (spante.chosen().isNotEmpty() && rx.spantePortsBusy().isNotEmpty()) w = "DriftOS audio ports " + rx.spantePortsBusy() + " are in use on this computer (is DriftNet open?). Quit it, then pick the unit again.";
+        else if (spante.getState() == bridge::SpanteControl::State::busy) w = "The DriftOS SP-16 at " + spante.chosen() + " is already sending to another computer. Stop it there; the Bridge takes over when it is free.";
+        else if (spante.chosen().isNotEmpty() && shown.empty() && spante.getState() == bridge::SpanteControl::State::idle) w = "Waiting for the DriftOS SP-16 at " + spante.chosen() + ". On the unit: UTILITY > AUDIO > NETWORK AUDIO = AUTO, same network.";
         else if (! shown.empty() && now - lastAliveAt > 5.0) w = "No audio from the SP-16 for " + juce::String ((int) (now - lastAliveAt)) + " s. Check SEND on the unit, and that both are on the same network.";
         else if (gapsRecent > 0) w = "Gaps in the audio. Raise the receive buffer, or use a network cable instead of Wi-Fi.";
         else if (take && take->dropped() > 0) w = "The disk can't keep up with the recording: some audio was dropped.";

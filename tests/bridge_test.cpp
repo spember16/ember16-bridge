@@ -4,8 +4,28 @@
 #include <cstdio>
 #include <cmath>
 #include "../Source/Receiver.h"
+#include "../Source/Spante.h"
 #include "vban_send.h"
 #include "vban_find.h"   // a copy of EMBER16's SEND TO finder (juce/app/NetFind.h)
+
+
+// [spante] one DriftOS packet: RTP PT 96 (mono layout) or 97 (stereo), L24 big-endian, 48 frames x ch; an impulse at absolute sample `click` on ch 0
+static std::vector<uint8_t> spantePacket (int ch, uint16_t seq, uint32_t ts, uint32_t ssrc, uint32_t click, float level = 0.0f, int pt = 96)
+{
+    std::vector<uint8_t> v (12 + 48 * ch * 3, 0);
+    v[0] = 0x80; v[1] = (uint8_t) pt; v[2] = (uint8_t) (seq >> 8); v[3] = (uint8_t) seq;
+    for (int i = 0; i < 4; ++i) { v[4 + i] = (uint8_t) (ts >> (24 - 8 * i)); v[8 + i] = (uint8_t) (ssrc >> (24 - 8 * i)); }
+    for (int f = 0; f < 48; ++f)
+        for (int c = 0; c < ch; ++c)
+        {
+            float x = level;
+            if (c == 0 && ts + (uint32_t) f == click) x = 0.9f;
+            const int32_t q = (int32_t) std::lrint (x * 8388607.0f);
+            uint8_t* d = v.data() + 12 + (f * ch + c) * 3;
+            d[0] = (uint8_t) (q >> 16); d[1] = (uint8_t) (q >> 8); d[2] = (uint8_t) q;
+        }
+    return v;
+}
 
 static int fails = 0;
 static void check (bool ok, const char* what) { std::printf ("%s %s\n", ok ? "ok  " : "FAIL", what); if (! ok) ++fails; }
@@ -263,6 +283,169 @@ int main()
         for (uint32_t f = 20; f < 40; ++f) { auto p = packet (48, 8, f, phase, 0.06); tx.write ("127.0.0.1", 16981, p.data(), (int) p.size()); juce::Thread::sleep (2); }
         juce::Thread::sleep (100);
         check (heard && none && rx.streams().size() == 1, "pick: locked to another SP-16 = not played but listed; any SP-16 = played");
+    }
+
+    {   // [spante] alignment: tracks 9-16 start 3 packets late, the mixes 1 packet late; the same click on track 1, track 9
+        // and the master must land on the same output sample (shared RTP timeline, flow 1 leads)
+        auto tl = std::make_shared<bridge::SharedTimeline>();
+        auto lead = std::make_shared<bridge::Stream> ("DRIFTOS-T01-08", "x", 8, 48000, true);
+        auto up = std::make_shared<bridge::Stream> ("DRIFTOS-T09-16", "x", 8, 48000, true);
+        auto mix = std::make_shared<bridge::Stream> ("DRIFTOS-MIXES", "x", 6, 48000, false);
+        for (auto* s : { up.get(), mix.get() }) { s->leader = lead.get(); s->leaderHold = lead; }
+        for (auto* s : { lead.get(), up.get(), mix.get() }) s->timeline = tl;
+        lead->outFirst.store (2); up->outFirst.store (18); mix->outFirst.store (0); mix->pairOut[1].store (-1); mix->pairOut[2].store (-1);
+        const uint32_t ts0 = 0xfffff000u, click = ts0 + 48 * 400 + 17;       // across the 32-bit wrap too
+        std::vector<std::vector<float>> out (40, std::vector<float> (48));
+        std::vector<float*> ptr (40);
+        juce::int64 at[3] = { -1, -1, -1 }; juce::int64 frame = 0;
+        for (int k = 0; k < 900; ++k)
+        {
+            const uint32_t ts = ts0 + 48u * (uint32_t) k;
+            auto a = spantePacket (8, (uint16_t) k, ts, 1, click); lead->pushRtp (ts, a.data() + 12, 48);
+            if (k >= 3) { auto b = spantePacket (8, (uint16_t) k, ts, 2, click); up->pushRtp (ts, b.data() + 12, 48); }
+            if (k >= 1) { auto c = spantePacket (6, (uint16_t) k, ts, 3, click); mix->pushRtp (ts, c.data() + 12, 48); }
+            for (int c = 0; c < 40; ++c) { std::fill (out[(size_t) c].begin(), out[(size_t) c].end(), 0.0f); ptr[(size_t) c] = out[(size_t) c].data(); }
+            lead->pull (ptr.data(), 40, 48, 48000.0, 5.0); up->pull (ptr.data(), 40, 48, 48000.0, 5.0); mix->pull (ptr.data(), 40, 48, 48000.0, 5.0);
+            const int chans[3] = { 2, 18, 0 };                             // track 1 (3-4), track 9 (19-20), master L (1)
+            for (int i = 0; i < 3; ++i)
+                for (int f = 0; f < 48 && at[i] < 0; ++f) if (std::abs (out[(size_t) chans[i]][(size_t) f]) > 0.4f) at[i] = frame + f;
+            frame += 48;
+        }
+        const bool mono = out.size() > 3 && lead->pairs() == 8 && lead->chL (3) == 3 && lead->chR (3) == 3 && mix->pairs() == 3 && mix->chR (2) == 5;
+        juce::String b; b << "spante alignment: click on track 1 / track 9 / master at output samples " << at[0] << " / " << at[1] << " / " << at[2];
+        check (at[0] > 0 && at[0] == at[1] && at[0] == at[2], b.toRawUTF8());
+        check (mono, "spante layout: 8 mono tracks per track flow, the mixes as 3 stereo pairs");
+    }
+    {   // [spante] the real receiver: flows on 5004 / 5006 / 5008 from the picked unit; wrong SSRCs and other senders refused
+        bridge::Receiver rx (16982);
+        rx.setSpanteSource ("127.0.0.1");
+        juce::DatagramSocket tx (false);
+        const uint32_t ssrc = 0x2468ace1u;
+        for (int k = 0; k < 60; ++k)
+        {
+            const uint32_t ts = 48u * (uint32_t) k;
+            auto a = spantePacket (8, (uint16_t) k, ts, ssrc, 99999999u, 0.25f); tx.write ("127.0.0.1", 5004, a.data(), (int) a.size());
+            auto b = spantePacket (8, (uint16_t) k, ts, ssrc ^ 0x80000000u, 99999999u, 0.25f); tx.write ("127.0.0.1", 5006, b.data(), (int) b.size());
+            auto c = spantePacket (6, (uint16_t) k, ts, ssrc ^ 0x40000000u, 99999999u, 0.25f); tx.write ("127.0.0.1", 5008, c.data(), (int) c.size());
+            auto bad = spantePacket (6, (uint16_t) k, ts, 0x11111111u, 99999999u, 0.9f); tx.write ("127.0.0.1", 5008, bad.data(), (int) bad.size());
+            juce::Thread::sleep (1);
+        }
+        juce::Thread::sleep (100);
+        int t1 = 0, t2 = 0, mx = 0; bool lead = false, noBad = true;
+        for (auto& s : rx.streams())
+        {
+            if (s->name == "DRIFTOS-T01-08" && s->channels == 8 && s->mono && s->inRate == 48000) ++t1;
+            if (s->name == "DRIFTOS-T09-16" && s->channels == 8 && s->leader != nullptr && s->leader->name == "DRIFTOS-T01-08") { ++t2; lead = true; }
+            if (s->name == "DRIFTOS-MIXES" && s->channels == 6 && ! s->mono) { ++mx; noBad = s->takePeak (0) < 0.5f; }
+        }
+        check (t1 == 1 && t2 == 1 && mx == 1 && lead, "spante receiver: tracks 1-8, 9-16 (led by 1-8) and the mixes from the picked unit");
+        check (noBad, "spante receiver: a packet with another session's SSRC is refused");
+        rx.setSpanteSource ("");
+        juce::Thread::sleep (20);
+        int left = 0; for (auto& s : rx.streams()) if (bridge::isSpanteName (s->name)) ++left;
+        check (left == 0, "spante receiver: unpicking the unit drops its streams");
+    }
+    {   // [spante] the 40-ch stereo layout (PT 97): 5004 / 5006 / 5010 / 5012 = tracks 1-4 / 5-8 / 9-12 / 13-16 as L/R
+        // pairs, 5008 = master, FX return, phones, dry input; SSRC tags bit 31 / 30 / 29 / 31+29; then the unit falls
+        // back to the mono layout (an older DriftOS) on a new SSRC
+        bridge::Receiver rx (16983);
+        rx.setSpanteSource ("127.0.0.1");
+        juce::DatagramSocket tx (false);
+        const uint32_t ssrc = 0x13579bdfu;
+        const int ports[5] = { 5004, 5006, 5008, 5010, 5012 };
+        const uint32_t tag[5] = { 0, 0x80000000u, 0x40000000u, 0x20000000u, 0xa0000000u };
+        for (int k = 0; k < 60; ++k)
+        {
+            const uint32_t ts = 48u * (uint32_t) k;
+            for (int f : { 2, 3, 4, 0, 1 })                                  // the sender's order: bus, 5010, 5012, 5004, 5006
+            {
+                auto a = spantePacket (8, (uint16_t) k, ts, ssrc ^ tag[f], 99999999u, 0.25f, 97);
+                tx.write ("127.0.0.1", ports[f], a.data(), (int) a.size());
+            }
+            auto bad = spantePacket (8, (uint16_t) k, ts, ssrc ^ 0x80000000u, 99999999u, 0.9f, 97);   // 5006's tag on 5010
+            tx.write ("127.0.0.1", 5010, bad.data(), (int) bad.size());
+            auto mixed = spantePacket (8, (uint16_t) k, ts, ssrc ^ 0x80000000u, 99999999u, 0.9f, 96); // the other layout
+            tx.write ("127.0.0.1", 5006, mixed.data(), (int) mixed.size());
+            juce::Thread::sleep (1);
+        }
+        juce::Thread::sleep (100);
+        const char* names[5] = { "DRIFTOS-T01-04", "DRIFTOS-T05-08", "DRIFTOS-MIXES", "DRIFTOS-T09-12", "DRIFTOS-T13-16" };
+        int found = 0; bool led = true, stereoPairs = true, noBad = true;
+        for (auto& s : rx.streams())
+            for (int f = 0; f < 5; ++f)
+                if (s->name == names[f])
+                {
+                    ++found;
+                    stereoPairs = stereoPairs && s->channels == 8 && ! s->mono && s->pairs() == 4 && s->chR (3) == 7;
+                    if (f != 0) led = led && s->leader != nullptr && s->leader->name == names[0];
+                    if (f == 1 || f == 3) noBad = noBad && s->takePeak (0) < 0.5f;
+                }
+        check (found == 5 && led, (juce::String ("spante stereo: five flows (tracks 1-4, 5-8, 9-12, 13-16, mixes), all led by 5004 (found ") + juce::String (found) + (led ? ", led)" : ", NOT led)")).toRawUTF8());
+        check (stereoPairs, "spante stereo: every flow is 4 stereo pairs (the mixes: master, FX return, phones, input)");
+        check (noBad, "spante stereo: a wrong SSRC tag or a PT 96 packet in a PT 97 session is refused");
+        for (int k = 60; k < 100; ++k)                                       // the unit restarts in the mono layout
+        {
+            const uint32_t ts = 48u * (uint32_t) k, s2 = 0x0badcafeu;
+            auto a = spantePacket (8, (uint16_t) k, ts, s2, 99999999u, 0.25f); tx.write ("127.0.0.1", 5004, a.data(), (int) a.size());
+            auto b = spantePacket (8, (uint16_t) k, ts, s2 ^ 0x80000000u, 99999999u, 0.25f); tx.write ("127.0.0.1", 5006, b.data(), (int) b.size());
+            juce::Thread::sleep (1);
+        }
+        juce::Thread::sleep (100);
+        juce::StringArray now; for (auto& s : rx.streams()) if (bridge::isSpanteName (s->name)) now.add (s->name);
+        now.sort (false);
+        check (now.joinIntoString (",") == "DRIFTOS-T01-08,DRIFTOS-T09-16", ("spante stereo -> mono: the old layout's streams go, the mono ones come (" + now.joinIntoString (",") + ")").toRawUTF8());
+        for (int k = 100; k < 140; ++k)                                      // DriftNet 0.5.0's native layout: PT 98, 44.1 kHz
+        {
+            const uint32_t ts = 48u * (uint32_t) k, s3 = 0x5eed1234u;
+            for (int f : { 2, 3, 4, 0, 1 }) { auto a = spantePacket (8, (uint16_t) k, ts, s3 ^ tag[f], 99999999u, 0.25f, 98); tx.write ("127.0.0.1", ports[f], a.data(), (int) a.size()); }
+            juce::Thread::sleep (1);
+        }
+        juce::Thread::sleep (100);
+        int native = 0; bool rate441 = true;
+        for (auto& s : rx.streams()) if (bridge::isSpanteName (s->name)) { ++native; rate441 = rate441 && s->inRate == 44100 && s->channels == 8 && ! s->mono; }
+        check (native == 5 && rate441, "spante native (PT 98): the five stereo flows at 44.1 kHz");
+        rx.setSpanteSource ("");
+    }
+    {   // [spante] handshake against a fake DriftOS unit (its rules: DriftOS DriftNetDiscovery.h Subscription)
+        bridge::SpanteControl ctl;
+        juce::DatagramSocket unit (false);
+        unit.bindToPort (0);
+        const juce::String id = "0123456789abcdef", key = "fedcba9876543210";
+        auto say = [&] (const juce::String& t) { const auto u = t.toStdString(); unit.write ("127.0.0.1", bridge::kSpanteControlPort, u.data(), (int) u.size()); };
+        auto hear = [&] (int ms, int& fromPort) -> juce::String
+        {
+            char b[256]; juce::String ip;
+            if (unit.waitUntilReady (true, ms) != 1) return {};
+            const int n = unit.read (b, 255, false, ip, fromPort); if (n <= 0) return {};
+            b[n] = 0; return juce::String (b);
+        };
+        say ("SPANTE1 SP16 " + id);
+        juce::Thread::sleep (100);
+        const bool listed = ctl.units().size() == 1 && ctl.units()[0].id == id;
+        int fp = 0;
+        const bool quiet = hear (300, fp).isEmpty();                        // nothing is selected without a pick
+        ctl.choose ("127.0.0.1");
+        const auto sel = hear (1500, fp);
+        const bool fromCtl = fp == bridge::kSpanteControlPort;
+        say ("SPANTE1 OFFER " + id + " " + key);
+        juce::StringArray got;
+        const double t0 = juce::Time::getMillisecondCounterHiRes();
+        while (juce::Time::getMillisecondCounterHiRes() - t0 < 1700) { const auto m = hear (100, fp); if (m.isNotEmpty()) got.add (m); }
+        int plays = 0, buses = 0, stereo = 0, native = 0;
+        for (auto& m : got) { if (m == "SPANTE1 PLAY " + key) ++plays; if (m == "SPANTE1 BUSES " + key) ++buses; if (m == "SPANTE1 STEREO " + key) ++stereo; if (m == "SPANTE1 NATIVE " + key) ++native; }
+        ctl.choose ("");
+        juce::String stop; for (int i = 0; i < 5 && stop != "SPANTE1 STOP " + key; ++i) stop = hear (200, fp);
+        check (listed && quiet, "spante handshake: the unit is listed, and nothing is sent to it until it is picked");
+        check (sel == "SPANTE1 SELECT " + id && fromCtl, "spante handshake: the pick sends SELECT from port 52167");
+        check (plays >= 2 && buses >= 2 && stereo >= 2 && native >= 2, (juce::String ("spante handshake: OFFER -> BUSES + STEREO + NATIVE + PLAY, renewed (") + juce::String (plays) + " PLAY in 1.7 s)").toRawUTF8());
+        check (stop == "SPANTE1 STOP " + key, "spante handshake: unpicking sends STOP with the key");
+        ctl.choose ("127.0.0.1");
+        say ("SPANTE1 SP16 " + id);
+        hear (1500, fp);
+        say ("SPANTE1 BUSY " + id);
+        juce::Thread::sleep (100);
+        check (ctl.getState() == bridge::SpanteControl::State::busy, "spante handshake: BUSY is reported (the unit streams elsewhere)");
+        ctl.choose ("");
     }
     std::printf ("bridge_test: %s\n", fails ? (juce::String (fails) + " failed").toRawUTF8() : "all passed");
     return fails ? 1 : 0;
