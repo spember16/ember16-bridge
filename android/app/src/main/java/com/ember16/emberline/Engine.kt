@@ -35,7 +35,7 @@ object Engine {
     @Volatile var take: Take? = null; private set
     @Volatile var lastTake: Take? = null; private set
     @Volatile var recordAll = false
-    @Volatile var video: VideoTake? = null      // CAMERA: the film being made (its sound = the main mix)
+    @Volatile var videos: List<VideoTake> = emptyList()   // CAMERA: the films being made (1, or 2 in dual two-files); their sound = the main mix
     @Volatile var monitorOn = false; private set
     val monitor = Monitor()
     @Volatile private var running = false
@@ -153,7 +153,7 @@ object Engine {
         }
         if (key == mainKey) {
             if (monitorOn) monitor.push(b, Vban.HEADER, pk.type, pk.channels, pk.samples, 0, minOf(1, pk.channels - 1))
-            video?.let { v -> v.audio(pk, b, if (fresh) v.now() else 0L) }
+            for (v in videos) v.audio(pk, b, if (fresh) v.now() else 0L)
         }
         take?.offer(key, pk, b, n)
     }

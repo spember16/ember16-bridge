@@ -20,6 +20,9 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.os.Build
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -38,79 +41,137 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// the camera: preview on a TextureView, plus the encoder's surface while filming
-class Camera(private val ctx: Context, private val view: TextureView) {
+// one camera (back or front): preview on a TextureView, plus extra surfaces while filming (an encoder's, or the
+// picture-in-picture compositor's). The setup (size, frame rate, stabilisation) needs a new capture session; the
+// manual controls (exposure, focus, white balance, zoom) only a new repeating request, so they act at once, also
+// while filming. The last automatic ISO / shutter / focus are read back, so MANUAL starts from what AUTO had.
+class Camera(private val ctx: Context, private val view: TextureView, val set: CamSettings, startFront: Boolean = false) {
     private val mgr = ctx.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("emberline camera").apply { start() }
     private val handler = Handler(thread.looper)
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewSurface: Surface? = null
-    @Volatile var front = false; private set
+    @Volatile var front = startFront; private set
     var sensorOrientation = 90; private set
-    val size = Size(1920, 1080)
+    var caps: CamCaps? = null; private set
+    var id: String? = null; private set
+    var forcedSize: Size? = null                       // dual mode: both cameras at a size they can share
+    val size: Size get() = forcedSize ?: set.size
     @Volatile var error: String? = null; private set
-    private var encoderSurface: Surface? = null
+    private var extra: List<Surface> = emptyList()
+    // read back from the camera (for the readouts and to seed MANUAL)
+    @Volatile var lastIso = 0; private set
+    @Volatile var lastShutterNs = 0L; private set
+    @Volatile var lastFocus = 0f; private set
+    var onOpened: (() -> Unit)? = null
 
-    private fun cameraId(): String? = mgr.cameraIdList.firstOrNull {
+    fun cameraId(front: Boolean): String? = mgr.cameraIdList.firstOrNull {
         val f = mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)
         f == if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+    }
+
+    fun loadCaps(): CamCaps? {
+        val i = cameraId(front) ?: return null
+        id = i
+        val ch = mgr.getCameraCharacteristics(i)
+        sensorOrientation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        return CamCaps(ch).also { caps = it }
     }
 
     @SuppressLint("MissingPermission")
     fun open() {
         close()
-        val id = cameraId() ?: run { error = "no camera"; return }
-        val ch = mgr.getCameraCharacteristics(id)
-        sensorOrientation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        loadCaps() ?: run { error = "no camera"; return }
         try {
-            mgr.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(d: CameraDevice) { device = d; error = null; startSession() }
+            mgr.openCamera(id!!, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) { device = d; error = null; startSession(); onOpened?.invoke() }
                 override fun onDisconnected(d: CameraDevice) { d.close(); if (device == d) device = null }
                 override fun onError(d: CameraDevice, e: Int) { d.close(); if (device == d) device = null; error = "camera error $e" }
             }, handler)
         } catch (e: Exception) { error = "camera: ${e.message}" }
     }
 
-    fun flip() { front = !front; if (device != null) open() }
+    fun flip() { front = !front; set.zoom = 1f; set.resetManual(); if (device != null) open() }
 
-    // filming: the encoder's surface joins the preview (a new capture session; the preview pauses for a moment)
-    fun setEncoder(s: Surface?) { android.util.Log.i("emberline", "setEncoder ${s != null}"); encoderSurface = s; handler.post { startSession() } }
+    // filming: these surfaces join the preview (a new capture session; the preview pauses for a moment)
+    fun setTargets(s: List<Surface>) { extra = s; handler.post { startSession() } }
+    fun setEncoder(s: Surface?) = setTargets(listOfNotNull(s))
+    // a new size / frame rate / stabilisation
+    fun reconfigure() { handler.post { startSession() } }
+    // manual controls changed
+    fun update() { handler.post { repeat() } }
+
+    private var targets: List<Surface> = emptyList()
 
     private fun startSession() {
         val d = device ?: return
         val st = view.surfaceTexture ?: return
         session?.close(); session = null
-        st.setDefaultBufferSize(size.width, size.height)
+        val pv = if (size.width > 1920) Size(1920, 1080) else size        // the preview never needs more than 1080p
+        st.setDefaultBufferSize(pv.width, pv.height)
         val ps = previewSurface ?: Surface(st).also { previewSurface = it }
-        val targets = listOfNotNull(ps, encoderSurface)
-        android.util.Log.i("emberline", "startSession targets=${targets.size}")
+        val t = listOf(ps) + extra
+        targets = t
         try {
             @Suppress("DEPRECATION")
-            d.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(s: CameraCaptureSession) {
-                    android.util.Log.i("emberline", "configured targets=${targets.size}")
-                    session = s
-                    val rq = d.createCaptureRequest(if (encoderSurface != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
-                    targets.forEach { rq.addTarget(it) }
-                    rq.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 30))
-                    rq.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                    try { s.setRepeatingRequest(rq.build(), null, handler) } catch (e: Exception) { error = "camera: ${e.message}"; android.util.Log.e("emberline", "repeat", e) }
-                }
-                override fun onConfigureFailed(s: CameraCaptureSession) { error = "camera: session failed"; android.util.Log.e("emberline", "session failed, targets=${targets.size}") }
+            d.createCaptureSession(t, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
+                override fun onConfigureFailed(s: CameraCaptureSession) { error = "this camera cannot film at ${if (size.width > 1920) "4K" else "${size.height}p"} here" }
             }, handler)
-        } catch (e: Exception) { error = "camera: ${e.message}"; android.util.Log.e("emberline", "session", e) }
+        } catch (e: Exception) { error = "camera: ${e.message}" }
         view.post { fitPreview() }
+    }
+
+    private fun repeat() {
+        val d = device ?: return
+        val s = session ?: return
+        val c = caps ?: return
+        try {
+            val rq = d.createCaptureRequest(if (targets.size > 1) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW)
+            targets.forEach { rq.addTarget(it) }
+            val fps = set.fps
+            rq.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, c.fpsRange(fps))
+            if (c.stab) rq.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (set.stab) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            if (Build.VERSION.SDK_INT >= 30 && c.zoomRange != null) rq.set(CaptureRequest.CONTROL_ZOOM_RATIO, set.zoom.coerceIn(c.zoomRange.lower, c.zoomRange.upper))
+            // exposure
+            val iso = set.iso; val sh = set.shutterNs
+            if (iso != null && sh != null && c.manualSensor) {
+                rq.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                rq.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                rq.set(CaptureRequest.SENSOR_EXPOSURE_TIME, minOf(sh, 1_000_000_000L / fps))   // never longer than a frame
+                rq.set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / fps)
+            } else {
+                rq.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                c.evRange?.let { rq.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, set.ev.coerceIn(it.lower, it.upper)) }
+            }
+            // focus
+            val f = set.focus
+            if (f != null && c.minFocus > 0f) {
+                rq.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                rq.set(CaptureRequest.LENS_FOCUS_DISTANCE, f.coerceIn(0f, c.minFocus))
+            } else rq.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            // white balance
+            val wbMode = CamSettings.WB_MODES[set.wb.coerceIn(0, CamSettings.WB_MODES.size - 1)]
+            rq.set(CaptureRequest.CONTROL_AWB_MODE, if (c.awb.contains(wbMode)) wbMode else CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            s.setRepeatingRequest(rq.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(cs: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                    res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
+                    res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastShutterNs = it }
+                    res.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { lastFocus = it }
+                }
+            }, handler)
+        } catch (e: Exception) { error = "camera: ${e.message}" }
     }
 
     // centre-crop the landscape camera image into the view, upright for a phone held upright
     fun fitPreview() {
         val vw = view.width.toFloat(); val vh = view.height.toFloat()
         if (vw <= 0 || vh <= 0) return
-        val bw = size.height.toFloat(); val bh = size.width.toFloat()       // the buffer as the system shows it (portrait)
+        val bw = 9f; val bh = 16f                                    // the buffer as the system shows it (portrait 16:9)
         val m = Matrix()
         val scale = maxOf(vw / bw, vh / bh)
-        m.setRectToRect(RectF(0f, 0f, vw, vh), RectF(0f, 0f, vw, vh), Matrix.ScaleToFit.FILL)
         m.postScale(scale * bw / vw, scale * bh / vh, vw / 2, vh / 2)
         view.setTransform(m)
     }
@@ -124,9 +185,14 @@ class Camera(private val ctx: Context, private val view: TextureView) {
     fun release() { close(); previewSurface?.release(); previewSurface = null; thread.quitSafely() }
 }
 
-// name = the WAV take's name, so the film and its WAVs are one take in TAKES
-class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotation: Int, val name: String) {
-    val folder = "Movies/EMBERLINE/"
+// one film: the take's target (the WAVs' place: the same take on the phone or the drive), suffix " back" / " front"
+// for dual mode's two files
+// externalInput: the picture-in-picture compositor draws into the encoder: frames upright (portrait `size`), the file's
+// rotation = how the phone was held
+class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotation: Int, val target: TakeTarget, suffix: String = "",
+                private val externalInput: Boolean = false, val size: android.util.Size = cam.size) {
+    val name get() = target.name
+    val folder get() = if (target.onDrive) target.where else "Movies/EMBERLINE"
     @Volatile var error: String? = null; private set
     @Volatile var finished = false; private set
     @Volatile var audioSeconds = 0.0; private set
@@ -161,23 +227,18 @@ class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotatio
     private val pcmQ = java.util.concurrent.ArrayBlockingQueue<ShortArray>(2000)
 
     init {
-        val cv = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, "EMBERLINE $name.mp4")
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, folder)
-        }
-        val uri = ctx.contentResolver.insert(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), cv)
-            ?: throw IllegalStateException("cannot create the video file")
-        pfd = ctx.contentResolver.openFileDescriptor(uri, "rw") ?: throw IllegalStateException("cannot open the video file")
+        val (p, _) = target.open("EMBERLINE $name$suffix.mp4", "video/mp4", true)
+        pfd = p
         muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         // upright in the file as the phone was held when RECORD was pressed
-        val hint = if (cam.front) (cam.sensorOrientation - deviceRotation + 360) % 360 else (cam.sensorOrientation + deviceRotation) % 360
+        val hint = if (externalInput) deviceRotation % 360
+                   else if (cam.front) (cam.sensorOrientation - deviceRotation + 360) % 360 else (cam.sensorOrientation + deviceRotation) % 360
         muxer.setOrientationHint(hint)
 
-        val vf = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, cam.size.width, cam.size.height).apply {
+        val vf = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, size.width, size.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 16_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_BIT_RATE, cam.set.bitrate())
+            setInteger(MediaFormat.KEY_FRAME_RATE, cam.set.fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
         venc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
@@ -197,7 +258,7 @@ class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotatio
         vThread = Thread({ drainVideo() }, "emberline video").apply { start() }
         aThread = Thread({ runAudio() }, "emberline aac").apply { start() }
         silence(1024)                        // the audio track exists from time 0 even before the SP-16 sends
-        cam.setEncoder(surface)
+        if (!externalInput) cam.setEncoder(surface)      // else the picture-in-picture compositor draws into it
     }
 
     fun now() = System.nanoTime()
@@ -350,7 +411,7 @@ class VideoTake(private val ctx: Context, private val cam: Camera, deviceRotatio
         stopping = true
         Thread({
             try {
-                cam.setEncoder(null)
+                if (!externalInput) cam.setEncoder(null)
                 venc.signalEndOfInputStream()
                 vThread.join(3000); aThread.join(3000)
                 synchronized(lock) { if (started) muxer.stop() }

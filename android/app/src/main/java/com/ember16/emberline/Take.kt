@@ -24,8 +24,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 // a 24-bit stereo WAV in the phone's Music collection; the header is rewritten every 2 s so a take cut short (app
 // killed, phone off) still opens up to that point
-class WavOut(ctx: Context, relPath: String, val fileName: String, private val rate: Int) {
-    private val resolver = ctx.contentResolver
+class WavOut(target: TakeTarget, val fileName: String, private val rate: Int) {
     val uri: Uri
     private val pfd: ParcelFileDescriptor
     private val ch: FileChannel
@@ -34,14 +33,8 @@ class WavOut(ctx: Context, relPath: String, val fileName: String, private val ra
     private var lastHeaderMs = 0L
 
     init {
-        val cv = ContentValues().apply {
-            put(MediaStore.Audio.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Audio.Media.MIME_TYPE, "audio/x-wav")
-            put(MediaStore.Audio.Media.RELATIVE_PATH, relPath)
-        }
-        uri = resolver.insert(MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), cv)
-            ?: throw IllegalStateException("cannot create $fileName")
-        pfd = resolver.openFileDescriptor(uri, "rw") ?: throw IllegalStateException("cannot open $fileName")
+        val (p, u) = target.open(fileName, "audio/x-wav", false)
+        pfd = p; uri = u
         ch = FileOutputStream(pfd.fileDescriptor).channel
         ch.position(0)
         ch.write(header(0))
@@ -76,7 +69,8 @@ class WavOut(ctx: Context, relPath: String, val fileName: String, private val ra
 
 class Take(private val ctx: Context, val all: Boolean, private val mainKey: () -> String?) {
     val name: String = SimpleDateFormat("yyyy-MM-dd HH-mm-ss", Locale.US).format(Date())
-    val folder = "Music/EMBERLINE/$name/"
+    val target: TakeTarget = Storage.target(ctx, name)      // the USB drive when chosen and plugged in, else the phone
+    val folder get() = target.where
     val startedMs = System.currentTimeMillis()
     val dropped = AtomicLong(0)
     @Volatile var bytes = 0L; private set
@@ -118,7 +112,7 @@ class Take(private val ctx: Context, val all: Boolean, private val mainKey: () -
                     val outs = ArrayList<WavOut>(); val chans = ArrayList<Pair<Int, Int>>()
                     for (p in 0 until pairs) {
                         val l = 2 * p; val r = minOf(it.channels - 1, 2 * p + 1)
-                        outs.add(WavOut(ctx, folder, Vban.pairName(it.stream, p) + ".wav", it.rate)); chans.add(l to r)
+                        outs.add(WavOut(target, Vban.pairName(it.stream, p) + ".wav", it.rate)); chans.add(l to r)
                     }
                     files += outs.size
                     StreamFiles(outs, chans, startPos)
