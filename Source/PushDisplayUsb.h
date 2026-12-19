@@ -3,7 +3,8 @@
 // surface, so open() failing with "held by another app" is the normal answer then (the Bridge's HELLO says display 0
 // and EMBER16 keeps everything on its own screen).
 //   macOS: IOKit's USB user client (no driver, no install).
-//   Windows / Linux: libusb-1.0 when the build found it (BRIDGE_LIBUSB); else not available.
+//   Windows: WinUSB through Ableton's "Push 2 Display" driver (installed with Live); SetupAPI finds it (PushUsbSelect.h).
+//   Linux: libusb-1.0 when the build found it (BRIDGE_LIBUSB); else not available.
 // Thread: a frame write blocks ~5-10 ms; the Bridge calls it from its own network thread, never the audio or UI thread.
 #pragma once
 #include <cstdint>

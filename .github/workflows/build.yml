@@ -3,6 +3,22 @@ on:
   push:
   workflow_dispatch:
 jobs:
+  # the Push 2 tests (no JUCE, quick): path selection with a fake SetupAPI, error and retry rules, frame bytes, and a
+  # --probe that links the real display code (WinUSB on Windows, IOKit on macOS) and opens it once (no Push here)
+  push-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S tests -B build/push-tests -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build/push-tests --config Release
+      - name: Test
+        run: ctest --test-dir build/push-tests -C Release --output-on-failure
   build:
     strategy:
       fail-fast: false

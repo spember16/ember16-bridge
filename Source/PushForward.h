@@ -8,12 +8,17 @@
 // and output with Track / Sync / Remote all OFF (then Live releases the port to the Bridge).
 // "Push without Live" (standalone): the Bridge puts Push in User mode itself at start and holds it there.
 //
+// Push's display: the Bridge takes it at the flip to EMBER16 when no other app has it. Live keeps it while it runs (the
+// status says so) and the Bridge tries again every 2 s while EMBER16 has Push, so it shows EMBER16 once Live quits or
+// Push is plugged in; the HELLO that follows tells EMBER16 the display is there. Never while Live has Push.
+//
 // Threads: MIDI-in callback (Push -> EMBER16, immediate), one network thread (EMBER16 -> Push, heartbeats, display).
 #pragma once
 #include <JuceHeader.h>
 #include <atomic>
 #include <mutex>
 #include "PushDisplayUsb.h"
+#include "PushUsbSelect.h"
 #include "PushWire.h"
 
 namespace push2
@@ -50,7 +55,9 @@ public:
     {
         if (in == nullptr || out == nullptr) return "Push 2: no User port found";
         std::lock_guard<std::mutex> l (mx);
-        const juce::String d = displayErr.isEmpty() ? juce::String (" . display") : " . display: " + displayErr;
+        const juce::String d = displayErr.isEmpty() ? juce::String (" . display")
+                             : displayErr == "off" ? juce::String (" . display: off")
+                             : " . display: " + displayErr + ", trying again";
         if (session.owner == Session::Owner::Live) return "Push 2: in Live (press User for EMBER16)";
         const bool ready = juce::Time::getMillisecondCounterHiRes() - readyAt.load() < 12000.0;
         return juce::String ("Push 2 -> ") + (ready ? "EMBER16 " + peer : "waiting for EMBER16 ...") + d;
@@ -86,10 +93,18 @@ private:
     void takeover()
     {
         sendToPush (Session::getAftertouchMode());                   // saved for the flip back
-        const bool ok = display.open();
-        { std::lock_guard<std::mutex> l (mx); displayErr = ok ? juce::String() : juce::String (display.error()); }
+        retry.reset();
+        openDisplay();
         haveFrame = false;
         hello();
+    }
+    // network thread only; false: displayErr says why, the next try waits DisplayRetry::kIntervalMs
+    bool openDisplay()
+    {
+        const bool ok = display.open();
+        { std::lock_guard<std::mutex> l (mx); displayErr = ok ? juce::String() : juce::String (display.error()); }
+        if (! ok) retry.failed (juce::Time::getMillisecondCounterHiRes());
+        return ok;
     }
     void bye()
     {
@@ -144,6 +159,11 @@ private:
                 send (kStreamCtl, h, kHeldBytes);
                 lastHeld = now;
             }
+            if (! display.isOpen() && retry.due (now) && openDisplay())          // Live quit / Push plugged in
+            {
+                hello();                                                         // display 1: EMBER16 sends frames
+                if (haveFrame) showFrame();
+            }
             if (now - lastHello >= 5000.0) hello();
             if (display.isOpen() && haveFrame && now - lastShown >= 1000.0) showFrame();   // Push blanks after 2 s
         }
@@ -170,8 +190,12 @@ private:
     }
     void showFrame()
     {
-        if (! display.sendFrame (asm_.fb.data())) { std::lock_guard<std::mutex> l (mx); displayErr = display.error(); }
         lastShown = juce::Time::getMillisecondCounterHiRes();
+        if (display.sendFrame (asm_.fb.data())) return;
+        { std::lock_guard<std::mutex> l (mx); displayErr = display.error(); }    // closed: unplugged or taken
+        retry.failed (lastShown);
+        hello();                                                                 // display 0
+
     }
 
     mutable std::mutex mx;
@@ -179,6 +203,7 @@ private:
     Splitter splitter;
     FrameAssembler asm_;
     UsbDisplay display;
+    DisplayRetry retry;                       // network thread only
     juce::String displayErr, target, peer;
     std::unique_ptr<juce::DatagramSocket> sock;
     std::unique_ptr<juce::MidiInput> in;

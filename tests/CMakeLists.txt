@@ -1,0 +1,31 @@
+# The Push 2 tests without JUCE, on every platform (CI job "push-tests"):
+#   cmake -S tests -B build/push-tests && cmake --build build/push-tests --config Release
+#   ctest --test-dir build/push-tests -C Release --output-on-failure
+# push_usb_test links the real display code (IOKit / WinUSB / libusb) and, with --probe, opens Push's display once and
+# says what it got ("no Push 2 on USB" on a machine without one).
+cmake_minimum_required(VERSION 3.22)
+project(EMBERLINE_PUSH_TESTS CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+enable_testing()
+set(SRC ${CMAKE_CURRENT_SOURCE_DIR}/../Source)
+add_executable(push_test push_test.cpp)
+add_executable(push_usb_test push_usb_test.cpp ${SRC}/PushDisplayUsb.cpp)
+target_compile_definitions(push_usb_test PRIVATE PUSH_USB_PROBE=1)
+if(APPLE)
+    target_link_libraries(push_usb_test PRIVATE "-framework IOKit" "-framework CoreFoundation")
+elseif(WIN32)
+    target_link_libraries(push_usb_test PRIVATE setupapi winusb)
+else()
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBUSB QUIET IMPORTED_TARGET libusb-1.0)
+    endif()
+    if(LIBUSB_FOUND)
+        target_compile_definitions(push_usb_test PRIVATE BRIDGE_LIBUSB=1)
+        target_link_libraries(push_usb_test PRIVATE PkgConfig::LIBUSB)
+    endif()
+endif()
+add_test(NAME push_test COMMAND push_test)
+add_test(NAME push_usb_test COMMAND push_usb_test)
+add_test(NAME push_usb_probe COMMAND push_usb_test --probe)

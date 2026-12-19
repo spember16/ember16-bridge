@@ -22,9 +22,12 @@ target_link_libraries(Ember16Bridge PRIVATE
     EmberlineFonts juce::juce_audio_formats
     juce::juce_audio_utils juce::juce_audio_devices juce::juce_gui_basics
     juce::juce_recommended_config_flags juce::juce_recommended_lto_flags juce::juce_recommended_warning_flags)
-# [push2] Push 2's display: IOKit on macOS; libusb-1.0 elsewhere when found (else the Bridge forwards MIDI / LEDs only)
+# [push2] Push 2's display: IOKit on macOS; WinUSB (Ableton's driver) on Windows; libusb-1.0 on Linux when found
+# (else the Bridge forwards MIDI / LEDs only). Tests: tests/CMakeLists.txt (no JUCE).
 if(APPLE)
     target_link_libraries(Ember16Bridge PRIVATE "-framework IOKit" "-framework CoreFoundation")
+elseif(WIN32)
+    target_link_libraries(Ember16Bridge PRIVATE setupapi winusb)
 else()
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)

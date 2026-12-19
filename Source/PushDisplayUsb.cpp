@@ -1,11 +1,22 @@
 // Push 2's display on the computer: see PushDisplayUsb.h. No JUCE here (IOKit's MacTypes.h and JUCE's Point clash).
 #include "PushDisplayUsb.h"
+#include "PushUsbSelect.h"
 #include <algorithm>
 #if defined (__APPLE__)
  #include <CoreFoundation/CoreFoundation.h>
  #include <IOKit/IOCFPlugIn.h>
  #include <IOKit/IOKitLib.h>
  #include <IOKit/usb/IOUSBLib.h>
+#elif defined (_WIN32)
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
+ #include <setupapi.h>
+ #include <winusb.h>
 #elif defined (BRIDGE_LIBUSB)
  #include <libusb.h>
 #endif
@@ -101,6 +112,102 @@ struct UsbDisplay::Impl
     bool write (const uint8_t* p, int n) { return (*intf)->WritePipeTO (intf, pipe, (void*) p, (UInt32) n, 1000, 1000) == kIOReturnSuccess; }
     IOUSBInterfaceInterface** intf = nullptr;
     UInt8 pipe = 0;
+#elif defined (_WIN32)
+    // WinUSB (Ableton's "Push 2 Display" driver, installed with Live): SetupAPI finds interface 0, CreateFile +
+    // WinUsb_Initialize open it. The handle is exclusive: while Live runs it has it, and CreateFile says access denied.
+    static std::string narrow (const wchar_t* w)
+    {
+        std::string s;
+        for (; w != nullptr && *w != 0; ++w) s += (*w < 128) ? (char) *w : '?';   // paths and GUIDs are ASCII
+        return s;
+    }
+    static std::wstring widen (const std::string& s) { return std::wstring (s.begin(), s.end()); }
+    struct SetupApiSource final : DeviceSource
+    {
+        std::vector<std::string> interfacePaths (const std::string& guid) override
+        {
+            std::vector<std::string> out;
+            GuidBytes b;
+            if (! parseGuid (guid, b)) return out;
+            GUID g; g.Data1 = b.d1; g.Data2 = b.d2; g.Data3 = b.d3;
+            std::memcpy (g.Data4, b.d4, 8);
+            HDEVINFO set = SetupDiGetClassDevsW (&g, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+            if (set == INVALID_HANDLE_VALUE) return out;
+            SP_DEVICE_INTERFACE_DATA ifd {}; ifd.cbSize = sizeof ifd;
+            for (DWORD i = 0; SetupDiEnumDeviceInterfaces (set, nullptr, &g, i, &ifd); ++i)
+            {
+                DWORD need = 0;
+                SetupDiGetDeviceInterfaceDetailW (set, &ifd, nullptr, 0, &need, nullptr);
+                if (need < sizeof (SP_DEVICE_INTERFACE_DETAIL_DATA_W)) continue;
+                std::vector<uint8_t> mem (need);
+                auto* det = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*> (mem.data());
+                det->cbSize = sizeof (SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+                if (SetupDiGetDeviceInterfaceDetailW (set, &ifd, det, need, nullptr, nullptr)) out.push_back (narrow (det->DevicePath));
+            }
+            SetupDiDestroyDeviceInfoList (set);
+            return out;
+        }
+        std::vector<std::string> displayDeviceGuids (bool& present) override
+        {
+            std::vector<std::string> out;
+            present = false;
+            HDEVINFO set = SetupDiGetClassDevsW (nullptr, L"USB", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+            if (set == INVALID_HANDLE_VALUE) return out;
+            SP_DEVINFO_DATA dev {}; dev.cbSize = sizeof dev;
+            for (DWORD i = 0; SetupDiEnumDeviceInfo (set, i, &dev); ++i)
+            {
+                wchar_t id[512];
+                if (! SetupDiGetDeviceInstanceIdW (set, &dev, id, 512, nullptr) || ! isDisplayPath (narrow (id))) continue;
+                present = true;
+                HKEY k = SetupDiOpenDevRegKey (set, &dev, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+                if (k == INVALID_HANDLE_VALUE) continue;
+                for (const wchar_t* name : { L"DeviceInterfaceGUIDs", L"DeviceInterfaceGUID" })
+                {
+                    wchar_t v[1024] {}; DWORD type = 0, bytes = sizeof v - 2 * sizeof (wchar_t);
+                    if (RegQueryValueExW (k, name, nullptr, &type, (LPBYTE) v, &bytes) != ERROR_SUCCESS) continue;
+                    std::string m;
+                    for (DWORD c = 0; c < bytes / sizeof (wchar_t); ++c) m += (v[c] != 0 && v[c] < 128) ? (char) v[c] : '\0';
+                    for (auto& g : splitMultiSz (m)) out.push_back (g);
+                }
+                RegCloseKey (k);
+            }
+            SetupDiDestroyDeviceInfoList (set);
+            return out;
+        }
+    };
+    bool open()
+    {
+        if (open_) return true;
+        SetupApiSource src;
+        std::string path, e;
+        if (! findDisplayPath (src, path, e)) return failOpen (e);
+        file = CreateFileW (widen (path).c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return failOpen (openErrorText ("open", GetLastError()));
+        if (! WinUsb_Initialize (file, &wu))
+        {
+            const DWORD le = GetLastError();
+            CloseHandle (file); file = INVALID_HANDLE_VALUE; wu = nullptr;
+            return failOpen (openErrorText ("WinUSB init", le));
+        }
+        ULONG timeout = 1000;                                       // ms: a stalled write never blocks the thread
+        WinUsb_SetPipePolicy (wu, 0x01, PIPE_TRANSFER_TIMEOUT, sizeof timeout, &timeout);
+        open_ = true; err.clear();
+        return true;
+    }
+    void close()
+    {
+        if (wu != nullptr) { WinUsb_Free (wu); wu = nullptr; }
+        if (file != INVALID_HANDLE_VALUE) { CloseHandle (file); file = INVALID_HANDLE_VALUE; }
+        open_ = false;
+    }
+    bool write (const uint8_t* p, int n)
+    {
+        ULONG done = 0;
+        return WinUsb_WritePipe (wu, 0x01, (PUCHAR) p, (ULONG) n, &done, nullptr) && done == (ULONG) n;
+    }
+    HANDLE file = INVALID_HANDLE_VALUE;
+    WINUSB_INTERFACE_HANDLE wu = nullptr;
 #elif defined (BRIDGE_LIBUSB)
     bool open()
     {
@@ -126,7 +233,7 @@ struct UsbDisplay::Impl
     void close() { open_ = false; }
     bool write (const uint8_t*, int) { return false; }
 #endif
-    bool failOpen (const char* e) { err = e; return false; }
+    bool failOpen (const std::string& e) { err = e; return false; }
     bool fail (const char* e) { err = e; close(); return false; }
     bool open_ = false;
     std::string err;
