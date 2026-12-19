@@ -8,6 +8,7 @@
 #include "Receiver.h"
 #include "Recorder.h"
 #include "Spante.h"
+#include "PushForward.h"
 
 namespace ui
 {
@@ -567,6 +568,22 @@ public:
         recBtn.setTooltip ("Record every track and the master to WAV files (the SP-16's own rate, 24-bit), one folder per take");
         addChildComponent (recBtn); recBtn.setVisible (recEnable.getToggleState());
 
+        // [push2] Push 2 -> EMBER16 (Live's User button flips Push between Live and EMBER16)
+        pushEnable.setButtonText ("Push 2 to EMBER16");
+        pushEnable.setTooltip ("Press User on Push 2: Push plays EMBER16 over the network (LEDs too); press User again for Live. "
+                               "In Live, set the Push 2 User Port's Track / Sync / Remote to off.");
+        pushEnable.setToggleState (f.getBoolValue ("push2", false), juce::dontSendNotification);
+        pushStandalone.setButtonText ("Push without Live");
+        pushStandalone.setTooltip ("Live is not running: the Bridge puts Push in User mode itself, and Push's display shows EMBER16");
+        pushStandalone.setToggleState (f.getBoolValue ("push2Standalone", false), juce::dontSendNotification);
+        pushEnable.onClick = pushStandalone.onClick = [this]
+        {
+            settings.f().setValue ("push2", pushEnable.getToggleState());
+            settings.f().setValue ("push2Standalone", pushStandalone.getToggleState());
+            applyPush();
+        };
+        addAndMakeVisible (pushEnable); addAndMakeVisible (pushStandalone);
+
         sourceBox.getProperties().set ("plain", true);
         sourceBox.onChange = [this] { pickSource(); };
         sourceBox.setTooltip ("Which SP-16 to play: any EMBER16, one by its address, or a DriftOS unit (picking it starts its audio)");
@@ -579,7 +596,8 @@ public:
         addChildComponent (view); addAndMakeVisible (waiting);
 
         refreshDeviceBoxes(); refreshSources();
-        setSize (980, 700);
+        applyPush();
+        setSize (980, 790);
         startTimerHz (25);
     }
     ~MainComponent() override
@@ -676,6 +694,12 @@ public:
             g.drawFittedText (recFolder.getFullPathName().replace (juce::File::getSpecialLocation (juce::File::userHomeDirectory).getFullPathName(), "~"),
                               18, folderBtn.getY() - 21, sideArea.getWidth() - 36, 18, juce::Justification::centredLeft, 1, 0.8f);
         }
+        heading (g, "PUSH 2", { 18, pushEnable.getY() - 26, 200, 18 });         // [push2]
+        if (pushEnable.getToggleState())
+        {
+            g.setColour (muted); g.setFont (body (11.5f));
+            g.drawFittedText (pushStatus, 18, pushStandalone.getBottom() + 2, sideArea.getWidth() - 36, 30, juce::Justification::topLeft, 2, 0.8f);
+        }
         // health box
         const auto hb = juce::Rectangle<float> (18.0f, (float) sideArea.getBottom() - 112.0f, (float) sideArea.getWidth() - 36.0f, 98.0f);
         g.setColour (line); g.drawRoundedRectangle (hb, 10.0f, 1.0f);
@@ -726,7 +750,9 @@ public:
         latency.setBounds (14, y, sideW - 28, 22); y += 80;
         y += 30;
         recEnable.setBounds (18, y, sideW - 36, 24); y += 54;
-        folderBtn.setBounds (18, y, 110, 24);
+        folderBtn.setBounds (18, y, 110, 24); y += 70;
+        pushEnable.setBounds (18, y, sideW - 36, 24); y += 28;                 // [push2]
+        pushStandalone.setBounds (18, y, sideW - 36, 24);
         const auto main = juce::Rectangle<int> (sideW + 1, 64, getWidth() - sideW - 1, getHeight() - 64 - 34).reduced (22, 16);
         noticeArea = notice.isNotEmpty() ? main.withTop (main.getBottom() - 52) : juce::Rectangle<int>();
         const auto area = notice.isNotEmpty() ? main.withTrimmedBottom (62) : main;
@@ -742,7 +768,9 @@ private:
     bridge::SpanteControl spante;             // [spante] DriftOS units: find, start, keep alive
     juce::ComboBox typeBox, deviceBox, rateBox, bufferBox, sourceBox;
     juce::Slider latency;
-    juce::ToggleButton recEnable;
+    juce::ToggleButton recEnable, pushEnable, pushStandalone;
+    push2::Forward push;                      // [push2]
+    juce::String pushStatus;
     juce::TextButton folderBtn;
     RecButton recBtn;
     juce::Viewport view;
@@ -1008,6 +1036,16 @@ private:
         if (waiting.isVisible()) waiting.repaint();
         if (recBtn.recording) recBtn.repaint();
         if (ticks % 12 == 1) health();
+        if (ticks % 12 == 5 && push.running() && push.status() != pushStatus) { pushStatus = push.status(); repaint (sideArea); }
+    }
+    // [push2] (re)start the forwarding to the picked SP-16 ("" = the first EMBER16 that answers on the LAN)
+    void applyPush()
+    {
+        push.stop();
+        pushStatus.clear();
+        if (pushEnable.getToggleState()) push.start (rx.getOnlyFrom(), pushStandalone.getToggleState());
+        pushStandalone.setEnabled (pushEnable.getToggleState());
+        repaint();
     }
     // [latency] every ~2 s: what each part of the chain adds right now (the measured receive buffer, not the slider),
     // so the SP-16 -> app delay can be read without an audio interface. Written to <app data>/EMBERLINE Bridge/latency.log

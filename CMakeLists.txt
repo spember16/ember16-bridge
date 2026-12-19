@@ -13,7 +13,7 @@ juce_add_binary_data(EmberlineFonts SOURCES
     Resources/fonts/Barlow-Regular.ttf Resources/fonts/Barlow-Medium.ttf Resources/fonts/Barlow-SemiBold.ttf
     Resources/fonts/BarlowCondensed-SemiBold.ttf Resources/fonts/BarlowCondensed-Bold.ttf)
 juce_generate_juce_header(Ember16Bridge)
-target_sources(Ember16Bridge PRIVATE Source/Main.cpp)
+target_sources(Ember16Bridge PRIVATE Source/Main.cpp Source/PushDisplayUsb.cpp)
 target_compile_features(Ember16Bridge PRIVATE cxx_std_17)
 target_compile_definitions(Ember16Bridge PRIVATE
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_APPLICATION_NAME_STRING="EMBERLINE Bridge" JUCE_APPLICATION_VERSION_STRING="0.2.1"
@@ -22,3 +22,16 @@ target_link_libraries(Ember16Bridge PRIVATE
     EmberlineFonts juce::juce_audio_formats
     juce::juce_audio_utils juce::juce_audio_devices juce::juce_gui_basics
     juce::juce_recommended_config_flags juce::juce_recommended_lto_flags juce::juce_recommended_warning_flags)
+# [push2] Push 2's display: IOKit on macOS; libusb-1.0 elsewhere when found (else the Bridge forwards MIDI / LEDs only)
+if(APPLE)
+    target_link_libraries(Ember16Bridge PRIVATE "-framework IOKit" "-framework CoreFoundation")
+else()
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBUSB QUIET IMPORTED_TARGET libusb-1.0)
+    endif()
+    if(LIBUSB_FOUND)
+        target_compile_definitions(Ember16Bridge PRIVATE BRIDGE_LIBUSB=1)
+        target_link_libraries(Ember16Bridge PRIVATE PkgConfig::LIBUSB)
+    endif()
+endif()
