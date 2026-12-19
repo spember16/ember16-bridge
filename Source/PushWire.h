@@ -11,6 +11,7 @@
 // Keep these constants equal to EMBER16's: both ends must change together.
 #pragma once
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -132,6 +133,23 @@ private:
     uint8_t status = 0;
     bool sysex = false;
 };
+
+// ---- Push's User port by name ---------------------------------------------------------------------------------------
+// macOS: "Ableton Push 2 Live Port" / "Ableton Push 2 User Port"; Windows: "Ableton Push 2" (Live) and
+// "MIDIIN2 (Ableton Push 2)" / "MIDIOUT2 (Ableton Push 2)" (User); Linux (ALSA): "Ableton Push 2 MIDI 1" / "... MIDI 2"
+// (the names Ableton's push-interface docs give; UNVERIFIED on this user's Windows machine).
+inline bool icontains (const std::string& h, const char* n)
+{
+    std::string a = h, b = n;
+    for (auto& c : a) c = (char) std::tolower ((unsigned char) c);
+    for (auto& c : b) c = (char) std::tolower ((unsigned char) c);
+    return a.find (b) != std::string::npos;
+}
+inline bool isPushUserPort (const std::string& n)
+{
+    if (! icontains (n, "push 2")) return false;
+    return icontains (n, "user port") || icontains (n, "midiin2") || icontains (n, "midiout2") || icontains (n, "midi 2");
+}
 
 // ---- the Bridge's Push state ------------------------------------------------------------------------------------------
 // fromPush(): every message from Push's User port. It tracks the MIDI mode replies (0x0A: 1 = User = EMBER16), what is

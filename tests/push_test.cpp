@@ -53,6 +53,11 @@ int main()
     s.fromPush (live, 9);
     CHECK (s.owner == Session::Owner::Live && s.flipped);
 
+    // the User port by name, never the Live port
+    CHECK (isPushUserPort ("Ableton Push 2 User Port") && ! isPushUserPort ("Ableton Push 2 Live Port"));
+    CHECK (isPushUserPort ("MIDIIN2 (Ableton Push 2)") && isPushUserPort ("MIDIOUT2 (Ableton Push 2)") && ! isPushUserPort ("Ableton Push 2"));
+    CHECK (isPushUserPort ("Ableton Push 2 MIDI 2") && ! isPushUserPort ("Ableton Push 2 MIDI 1") && ! isPushUserPort ("MIDIIN2 (SP-16)"));
+
     // the display frame: bytes worked out by hand
     std::vector<uint16_t> px ((size_t) kDispW * kDispH, 0);
     px[0] = 0xffff; px[1] = 0x1234;

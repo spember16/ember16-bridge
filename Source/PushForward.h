@@ -55,21 +55,14 @@ public:
         const bool ready = juce::Time::getMillisecondCounterHiRes() - readyAt.load() < 12000.0;
         return juce::String ("Push 2 -> ") + (ready ? "EMBER16 " + peer : "waiting for EMBER16 ...") + d;
     }
-    // port name tests (also used by the tests)
-    static bool isPushUserPort (const juce::String& n)
-    {
-        if (! n.containsIgnoreCase ("Push 2")) return false;
-        return n.containsIgnoreCase ("User") || n.startsWithIgnoreCase ("MIDIIN2") || n.startsWithIgnoreCase ("MIDIOUT2") || n.endsWith (" 2");
-    }
-
 private:
     Session::Owner sessionOwner() const { std::lock_guard<std::mutex> l (mx); return session.owner; }
     void openPorts()
     {
         for (auto& d : juce::MidiInput::getAvailableDevices())
-            if (isPushUserPort (d.name)) { in = juce::MidiInput::openDevice (d.identifier, this); break; }
+            if (isPushUserPort (d.name.toStdString())) { in = juce::MidiInput::openDevice (d.identifier, this); break; }
         for (auto& d : juce::MidiOutput::getAvailableDevices())
-            if (isPushUserPort (d.name)) { out = juce::MidiOutput::openDevice (d.identifier); break; }
+            if (isPushUserPort (d.name.toStdString())) { out = juce::MidiOutput::openDevice (d.identifier); break; }
         if (in != nullptr) in->start();
     }
     // Push -> here (MIDI thread)
