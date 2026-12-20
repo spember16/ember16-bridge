@@ -50,6 +50,11 @@ int main()
     CHECK (h[4] == 0);
     const auto back = s.restoreMessages();
     CHECK (back.size() == 17 + 8 + 9 && back[6] == 0x03 && back[7] == 5 && back[8] == 0x7f && back[17 + 6] == 0x05 && back[25 + 6] == 0x1e && back[25 + 7] == 0);
+    // the touch strip config read at takeover (0x18 reply) is written back with 0x17; only the first reply counts
+    const uint8_t strip[9] = { 0xf0, 0, 0x21, 0x1d, 1, 1, 0x18, 0x68, 0xf7 }, strip2[9] = { 0xf0, 0, 0x21, 0x1d, 1, 1, 0x18, 0x03, 0xf7 };
+    s.fromPush (strip, 9); s.fromPush (strip2, 9);
+    const auto back2 = s.restoreMessages();
+    CHECK (back2.size() == 17 + 8 + 9 + 9 && back2[34 + 6] == 0x17 && back2[34 + 7] == 0x68);
     s.fromPush (live, 9);
     CHECK (s.owner == Session::Owner::Live && s.flipped);
 

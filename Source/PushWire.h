@@ -153,7 +153,7 @@ inline bool isPushUserPort (const std::string& n)
 
 // ---- the Bridge's Push state ------------------------------------------------------------------------------------------
 // fromPush(): every message from Push's User port. It tracks the MIDI mode replies (0x0A: 1 = User = EMBER16), what is
-// held (for HELD and for the release at the flip), and the first palette (0x04) and aftertouch-mode (0x1F) replies of a
+// held (for HELD and for the release at the flip), and the first palette (0x04), aftertouch-mode (0x1F) and touch-strip config (0x18) replies of a
 // takeover, so restoreMessages() can give Live back what it had.
 constexpr uint8_t kHead[6] = { 0xf0, 0x00, 0x21, 0x1d, 0x01, 0x01 };
 class Session
@@ -171,6 +171,7 @@ public:
             if (m[6] == 0x0a && n == 9) setOwner (m[7] == 1 ? Owner::Ember : Owner::Live);
             else if (m[6] == 0x04 && n == 17 && owner == Owner::Ember) savePalette (m);
             else if (m[6] == 0x1f && n == 9 && owner == Owner::Ember && atSaved < 0) atSaved = m[7];
+            else if (m[6] == 0x18 && n == 9 && owner == Owner::Ember && stripSaved < 0) stripSaved = m[7];   // touch strip config
             return;
         }
         if (n < 2) return;
@@ -201,6 +202,7 @@ public:
         for (const auto& e : palette) v.insert (v.end(), e.begin(), e.end());
         if (! palette.empty()) { const uint8_t r[8] = { 0xf0, 0, 0x21, 0x1d, 1, 1, 0x05, 0xf7 }; v.insert (v.end(), r, r + 8); }
         if (atSaved >= 0) { const uint8_t a[9] = { 0xf0, 0, 0x21, 0x1d, 1, 1, 0x1e, (uint8_t) atSaved, 0xf7 }; v.insert (v.end(), a, a + 9); }
+        if (stripSaved >= 0) { const uint8_t t[9] = { 0xf0, 0, 0x21, 0x1d, 1, 1, 0x17, (uint8_t) stripSaved, 0xf7 }; v.insert (v.end(), t, t + 9); }
         return v;
     }
     static std::vector<uint8_t> getAftertouchMode() { return { 0xf0, 0, 0x21, 0x1d, 1, 1, 0x1f, 0xf7 }; }
@@ -212,7 +214,7 @@ private:
     {
         if (o == owner) return;
         owner = o; flipped = true;
-        if (o == Owner::Ember) { palette.clear(); atSaved = -1; }
+        if (o == Owner::Ember) { palette.clear(); atSaved = -1; stripSaved = -1; }
         clearHeld();                             // pads held across the flip end on the old side (5.1)
     }
     void savePalette (const uint8_t* m)
@@ -229,5 +231,6 @@ private:
     uint8_t buttons[16] {};
     std::vector<std::vector<uint8_t>> palette;
     int atSaved = -1;
+    int stripSaved = -1;                         // Push's touch strip config at takeover (0x18 reply), written back as 0x17
 };
 } // namespace push2
