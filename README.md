@@ -42,6 +42,20 @@ Build (JUCE 9, CMake): `cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Rele
 (`-DJUCE_DIR=<path>` if JUCE is not at ~/code/juce-9). Tests: `tests/bridge_test.sh`. A fake SP-16 for trying it
 (`tests/vban_send.h` is a copy of EMBER16's sender): `tests/fake_sp16.sh`, then `build/test/fake/fake_sp16 [seconds] [tracks 0/1] [host]`.
 
+## Push 2
+
+With an Ableton Push 2 on this computer, the Bridge makes it a second front panel for EMBER16 (2.0 or newer): pads, buttons,
+encoders, the touch strip, LEDs and the display go over the network.
+
+1. On the SP-16: UTILITY > PLAYING > **PUSH 2** = **VIA BRIDGE**. The computer and the SP-16 are on the same network, best with cables.
+2. In the Bridge, under **PUSH 2**, switch on **Push 2 to EMBER16**.
+3. With Live closed, also switch on **Push without Live**: Push shows EMBER16 at once, display included. With Live open, press
+   **User** on Push to go to EMBER16 and again to go back to Live; Live keeps the display. In Live's MIDI settings, set Track, Sync
+   and Remote of Push 2's *User Port* to off.
+
+The Bridge plays no part in it when Push is plugged into the SP-16 itself (PUSH 2 = **USB**). The Push display on Windows is new and
+has not been tried with a real Push 2 yet. Tests: `tests/push_test.sh`.
+
 ## EMBERLINE device for DAWs (Mac)
 
 `mac/driver` builds **EMBERLINE**, a 40-channel, 48 kHz CoreAudio device: the Bridge plays into it and your DAW records
