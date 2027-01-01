@@ -36,10 +36,13 @@ EMBERLINE Bridge.
 - Pick which SP-16 to play (any, or one by address) when several are on the network.
 - Remembers its settings (device, buffers, routing, mutes, record folder, chosen SP-16) between runs.
 - Clear warnings: port busy, no audio device, no audio from the SP-16, gaps (raise the buffer / use a cable).
+- Light: all tracks take about 1 % of a fast computer's core (up to 0.2.2 it was a third, too much for older computers).
+- Writes `latency.log` (Mac: `~/Library/EMBERLINE Bridge`, Windows: `%APPDATA%\EMBERLINE Bridge`): buffer, gaps, lost packets
+  and audio load every 2 seconds. Helpful when something crackles.
 - The latency shown is the receive buffer only; the audio device, any virtual cable and the DAW add their own.
 
 Build (JUCE 9, CMake): `cmake -S . -B build/app -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build/app`
-(`-DJUCE_DIR=<path>` if JUCE is not at ~/code/juce-9). Tests: `tests/bridge_test.sh`. A fake SP-16 for trying it
+(`-DJUCE_DIR=<path>` if JUCE is not at ~/code/juce-9). Tests: `tests/bridge_test.sh` first, then `tests/{tracks,stall,load,resampler}_test.sh`. A fake SP-16 for trying it
 (`tests/vban_send.h` is a copy of EMBER16's sender): `tests/fake_sp16.sh`, then `build/test/fake/fake_sp16 [seconds] [tracks 0/1] [host]`.
 
 ## Push 2

@@ -1118,7 +1118,7 @@ class BridgeApp final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "EMBERLINE Bridge"; }
-    const juce::String getApplicationVersion() override { return "0.2.3 TEST 2"; }
+    const juce::String getApplicationVersion() override { return "0.2.3"; }
     void initialise (const juce::String&) override
     {
         lnf = std::make_unique<ui::Lnf>();
