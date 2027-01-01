@@ -1058,7 +1058,8 @@ private:
         juce::String line = juce::Time::getCurrentTime().formatted ("%H:%M:%S") + "  device \"" + d->getName() + "\" "
             + juce::String ((int) sr) + " Hz, buffer " + juce::String (buf) + " (" + juce::String (buf * 1000.0 / sr, 2)
             + " ms), reported out latency " + juce::String (outLat * 1000.0 / sr, 2) + " ms, receive target "
-            + juce::String (latency.getValue(), 1) + " ms";
+            + juce::String (latency.getValue(), 1) + " ms, audio load " + juce::String (juce::roundToInt (devices.getCpuUsage() * 100.0))
+            + " %, too late " + juce::String (devices.getXRunCount());
         for (auto& s : shown)
             if (s->alive())
                 line << "\n    " << s->name << " (" << s->from << ", " << s->inRate << " Hz): buffer now "
@@ -1117,7 +1118,7 @@ class BridgeApp final : public juce::JUCEApplication
 {
 public:
     const juce::String getApplicationName() override { return "EMBERLINE Bridge"; }
-    const juce::String getApplicationVersion() override { return "0.2.3 TEST"; }
+    const juce::String getApplicationVersion() override { return "0.2.3 TEST 2"; }
     void initialise (const juce::String&) override
     {
         lnf = std::make_unique<ui::Lnf>();

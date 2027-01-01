@@ -6,6 +6,7 @@
 // clicks). A missing packet (frame counter gap) becomes silence of its length; an empty buffer restarts after a refill.
 // Packet format: VBAN spec revision 13 (28-byte header, PCM AUDIO). Licence: AGPL-3.0, as EMBER16.
 #pragma once
+#include "Resampler.h"
 #include <JuceHeader.h>
 #include <atomic>
 #include <cstring>
@@ -100,8 +101,8 @@ public:
     {
         ring.assign ((size_t) kCap * (size_t) ch, 0.0f);
         fifo = std::make_unique<juce::AbstractFifo> (kCap);
-        interp.resize ((size_t) ch);
-        scratchIn.assign ((size_t) ch, std::vector<float> (kScratch));
+        interp.prepare (ch, kScratch);
+        dst.assign ((size_t) ch, nullptr);
         scratchOut.assign ((size_t) ch, std::vector<float> (kMaxOut));
         zeros.assign ((size_t) kScratch, 0.0f);
         for (int p = 0; p < kPairs; ++p) { pairOut[p].store (kFollow); pairMono[p].store (false); pairGain[p].store (1.0f); }
@@ -268,7 +269,7 @@ public:
                 skip (ready - lag - (int) target); ready = (int) target + lag;
                 rpos = writePos.load() - ready;
             }
-            running = true; integ = 0.0; smooth = -1.0; for (auto& i : interp) i.reset();
+            running = true; integ = 0.0; smooth = -1.0; interp.reset();
             live.store (true);
         }
         else if (lead == nullptr && ready - lag > (int) (3.0 * target) + 4096)
@@ -297,27 +298,34 @@ public:
         fifo->prepareToRead (need, a, as, b, bs);
         for (int c = 0; c < channels; ++c)
         {
-            auto& s = scratchIn[(size_t) c];
+            float* const s = interp.input (c);
             int k = 0;
             for (int part = 0; part < 2; ++part)
             {
                 const int at = part ? b : a, len = part ? bs : as;
-                for (int j = 0; j < len; ++j, ++k) s[(size_t) k] = ring[(size_t) (at + j) * (size_t) channels + (size_t) c];
+                for (int j = 0; j < len; ++j, ++k) s[k] = ring[(size_t) (at + j) * (size_t) channels + (size_t) c];
             }
         }
-        int used = 0;
-        for (int c = 0; c < channels; ++c) used = interp[(size_t) c].process (ratio, scratchIn[(size_t) c].data(), scratchOut[(size_t) c].data(), n);
-        used = juce::jlimit (0, as + bs, used);
+        // only what is played somewhere costs work: muted pairs, and pairs on outputs this device does not have, are left out
+        std::fill (dst.begin(), dst.end(), nullptr);
+        float gain[kPairs] {}; int dest[kPairs] {};
+        for (int p = 0; p < pairs(); ++p)
+        {
+            gain[p] = pairGain[p].load(); dest[p] = pairDest (p);
+            if (gain[p] > 0.0f && dest[p] >= 0 && dest[p] < nOutCh) for (int c : { chL (p), chR (p) }) dst[(size_t) c] = scratchOut[(size_t) c].data();
+            else gain[p] = 0.0f;
+        }
+        const int used = juce::jlimit (0, as + bs, interp.process (ratio, dst.data(), n));
         if (recNow != nullptr && used > 0)
         {
             const float* rp[16];
-            for (int c = 0; c < channels && c < 16; ++c) rp[c] = scratchIn[(size_t) c].data();
+            for (int c = 0; c < channels && c < 16; ++c) rp[c] = interp.input (c);
             recNow->write (rp, juce::jmin (channels, 16), used);
         }
         for (int p = 0; p < pairs(); ++p)
         {
-            const float g = pairGain[p].load();
-            const int d = pairDest (p), l = chL (p), r = chR (p);
+            const float g = gain[p];
+            const int d = dest[p], l = chL (p), r = chR (p);
             if (g <= 0.0f || d < 0) continue;
             const float* L = scratchOut[(size_t) l].data();
             const float* R = scratchOut[(size_t) r].data();
@@ -349,8 +357,9 @@ private:
     std::atomic<bool> flush { false };
     std::vector<float> ring;
     std::unique_ptr<juce::AbstractFifo> fifo;
-    std::vector<juce::WindowedSincInterpolator> interp;
-    std::vector<std::vector<float>> scratchIn, scratchOut;
+    Resampler interp;
+    std::vector<std::vector<float>> scratchOut;
+    std::vector<float*> dst;
     std::vector<float> zeros;
     double recFrac = 0.0;
     // [record] a block with no audio still advances the take (silence of the input frames it stands for), so every
