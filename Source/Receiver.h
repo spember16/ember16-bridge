@@ -143,6 +143,17 @@ public:
     // EMBER16 sends the master after the tracks, so a leader steered on its own fill left the master short and it ran
     // dry (pops on the master only). The leader keeps its target on top of this, so the LAST stream has the target.
     std::atomic<int> groupLag { 0 };
+    // [regroup] audio thread only: render() picks each block who leads (the first stream switched on and arriving). `leader` above
+    // is only the start: that stream can go away or be switched off, and the others then kept following a clock that stood still.
+    Stream* steer = nullptr; bool picked = false;
+    Stream* leads() const { return picked ? steer : leader; }
+    void setSteer (Stream* to)
+    {
+        if (to == nullptr && leads() != nullptr) { smooth = -1.0; integ = juce::jlimit (-2.0, 2.0, adjShared.load() / 0.002); groupLag.store (0); }   // takes over at the same speed
+        steer = to; picked = true;
+    }
+    // the sender counts both on one timeline (a stream that started its count again is on its own until the rest follow)
+    bool sameCount (const Stream& o) const { return from == o.from && timeline == o.timeline && std::abs (written() - o.written()) < kCap; }
     juce::int64 written() const { return writePos.load(); }   // sender sample index after the last frame received
 
     // network thread
@@ -153,11 +164,12 @@ public:
         {
             const uint32_t gap = p.frame - prevFrame - 1;
             if (gap > 0 && gap < 64) { lost.fetch_add ((int) gap); writeSilence ((int) gap * p.samples); }   // a missing packet = its silence
+            else flush.store (true);                                         // the count jumped: what is buffered no longer fits it
         }
         havePrev = true; prevFrame = p.frame;
         int a, as, b, bs;
         fifo->prepareToWrite (p.samples, a, as, b, bs);
-        if (as + bs < p.samples) { overruns.fetch_add (1); return; }
+        if (as + bs < p.samples) { overruns.fetch_add (1); flush.store (true); return; }
         int k = 0;
         for (int part = 0; part < 2; ++part)
         {
@@ -192,12 +204,12 @@ public:
             const int32_t d = (int32_t) (ts - nextTs);                      // wraps cleanly
             if (d > 0 && d < 1 << 16) { lost.fetch_add (1); writeSilence (d); rtpPos += d; }   // a missing packet = its silence
             else if (d < 0) return;                                          // late / duplicate
-            else if (d != 0) { rtpPos = 0; }                                 // a jump: start the count again
+            else if (d != 0) { rtpPos = 0; flush.store (true); }             // a jump: start the count again
         }
         haveTs = true; nextTs = ts + (uint32_t) samples;
         int a, as, b, bs;
         fifo->prepareToWrite (samples, a, as, b, bs);
-        if (as + bs < samples) { overruns.fetch_add (1); return; }
+        if (as + bs < samples) { overruns.fetch_add (1); flush.store (true); rtpPos += samples; return; }
         int k = 0;
         for (int part = 0; part < 2; ++part)
         {
@@ -223,13 +235,25 @@ public:
     void pull (float* const* out, int nOutCh, int n, double outRate, double targetMs)
     {
         if (n <= 0 || n > kMaxOut) return;
-        if (! enabled.load()) { recSilence (n, outRate); return; }
+        // [regroup] switched off: keep the buffer empty, so it is in time when it is switched on again. Full (the computer's audio
+        // stood still) or a jump in the count: start again with what arrives now
+        if (! enabled.load() || flush.exchange (false)) { skip (fifo->getNumReady()); running = false; live.store (false); recSilence (n, outRate); return; }
         // frames of input to keep buffered: the chosen latency, never under two device blocks + a packet
         const double target = juce::jmax (targetMs * 0.001 * inRate, 2.0 * n * inRate / outRate + 48.0);
         int ready = fifo->getNumReady();
-        const int lag = leader == nullptr ? groupLag.load() : 0;            // [group fill]
-        Stream* const lead = leader != nullptr && leader->live.load() ? leader : nullptr;
-        if (! running && lead == nullptr && leader != nullptr && leader->alive()) { recSilence (n, outRate); return; }   // wait for the leader
+        Stream* const ldr = leads();
+        const int lag = ldr == nullptr ? groupLag.load() : 0;            // [group fill]
+        Stream* const lead = ldr != nullptr && ldr->live.load() ? ldr : nullptr;
+        if (running && lead != nullptr)
+        {   // [regroup] the leader jumped (back to its target after a stall) or is a new one: go to its position too
+            const juce::int64 want = lead->blockPos.load(), mine = writePos.load() - ready;
+            if (std::abs (want - mine) > kApart)
+            {
+                if (want > mine && want - mine <= ready - 64) { skip ((int) (want - mine)); ready -= (int) (want - mine); rpos = want; resyncs.fetch_add (1); }
+                else { running = false; live.store (false); }               // not there yet: wait for it below
+            }
+        }
+        if (! running && lead == nullptr && ldr != nullptr && ldr->alive()) { recSilence (n, outRate); return; }   // wait for the leader
         if (! running)
         {
             if (lead != nullptr)
@@ -249,7 +273,8 @@ public:
         }
         else if (lead == nullptr && ready - lag > (int) (3.0 * target) + 4096)
         {   // far too much (the computer stalled, or the latency was lowered): back to the target at once
-            skip (ready - lag - (int) target); ready = (int) target + lag; integ = 0.0; smooth = -1.0; resyncs.fetch_add (1);
+            const int over = ready - lag - (int) target;
+            skip (over); rpos += over; ready -= over; integ = 0.0; smooth = -1.0; resyncs.fetch_add (1);   // rpos: the others go along
         }
         // the ratio: nominal (in / out rate) steered by the fill error (P + slow I), within +-0.5 %
         // the fill, smoothed over ~0.5 s: packets arrive in bursts, the steering follows the trend only
@@ -316,10 +341,12 @@ public:
     std::atomic<int> lost { 0 }, overruns { 0 }, underruns { 0 }, packets { 0 }, resyncs { 0 };
     std::atomic<juce::uint32> lastPacketMs { 0 };
     std::atomic<float> fillMs { 0.0f }, ratioPpm { 0.0f };
+    bool usable() const { return enabled.load() && alive(); }
     bool alive() const { return juce::Time::getMillisecondCounter() - lastPacketMs.load() < 1000; }
 
 private:
-    static constexpr int kCap = 65536, kMaxOut = 4096, kScratch = 16384;
+    static constexpr int kCap = 65536, kMaxOut = 4096, kScratch = 16384, kApart = 600;   // kApart: over two packets (frames)
+    std::atomic<bool> flush { false };
     std::vector<float> ring;
     std::unique_ptr<juce::AbstractFifo> fifo;
     std::vector<juce::WindowedSincInterpolator> interp;
@@ -484,19 +511,31 @@ public:
             for (auto& s : snapshot) s->recNow = want ? s->recPending.load() : nullptr;
             recLocal = want; recActive.store (want);
         }
+        // [regroup] who leads: the stream that did, while it is on and arriving; else the first one that is
+        for (auto& s : snapshot)
+        {
+            Stream* to = nullptr;
+            if (s->usable())
+            {
+                for (auto& x : snapshot) if (x->usable() && x->leads() == nullptr && x->sameCount (*s)) { to = x.get(); break; }
+                if (to == nullptr) for (auto& x : snapshot) if (x->usable() && x->sameCount (*s)) { to = x.get(); break; }
+            }
+            if (to != nullptr && to != s.get()) { if (to->leads() != nullptr) to->setSteer (nullptr); s->setSteer (to); }
+            else s->setSteer (nullptr);
+        }
         // [group fill] each leader learns how far its slowest live follower trails it (peak hold, ~1 frame per block decay)
         for (auto& s : snapshot)
         {
-            if (s->leader != nullptr) continue;
+            if (s->leads() != nullptr) continue;
             juce::int64 worst = 0;
             const juce::int64 mine = s->written();
-            for (auto& f : snapshot)
-                if (f->leader == s.get() && f->enabled.load() && f->alive()) worst = juce::jmax (worst, mine - f->written());
+            for (auto& f : snapshot) if (f->leads() == s.get()) worst = juce::jmax (worst, mine - f->written());
             const int now = (int) juce::jlimit ((juce::int64) 0, (juce::int64) (s->inRate / 5), worst);
             const int held = s->groupLag.load();
             s->groupLag.store (now >= held ? now : juce::jmax (now, held - 1));
         }
-        for (auto& s : snapshot) s->pull (out, nOutCh, n, outRate, targetMs);
+        for (auto& s : snapshot) if (s->leads() == nullptr) s->pull (out, nOutCh, n, outRate, targetMs);   // leaders first: the others go to their position
+        for (auto& s : snapshot) if (s->leads() != nullptr) s->pull (out, nOutCh, n, outRate, targetMs);
     }
 
 private:

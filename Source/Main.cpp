@@ -1063,7 +1063,8 @@ private:
             if (s->alive())
                 line << "\n    " << s->name << " (" << s->from << ", " << s->inRate << " Hz): buffer now "
                      << juce::String (s->fillMs.load(), 2) << " ms, drift " << juce::String (s->ratioPpm.load(), 0)
-                     << " ppm, gaps " << s->underruns.load() << ", lost " << s->lost.load();
+                     << " ppm, gaps " << s->underruns.load() << ", lost " << s->lost.load()
+                     << ", thrown away " << s->overruns.load() << ", back in time " << s->resyncs.load();
         auto f = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("EMBERLINE Bridge").getChildFile ("latency.log");
         f.getParentDirectory().createDirectory();
         if (f.getSize() > 2000000) f.deleteFile();
